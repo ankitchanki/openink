@@ -1,5 +1,7 @@
 package io.github.parthkinkar.openink.ui
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -57,6 +59,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
@@ -171,7 +174,7 @@ internal fun ClusterButton(sym: String, label: String, on: Boolean = false, enab
  * Controls apart from the tools, at the top-left corner: back, touch mode, page manager (page
  * notebooks only), search, summarize, settings and the note picker. In view-only mode only the
  * navigation ones show. [compact] (portrait, design "Portrait (Clusters Collapsed)"): only back and
- * a panel button; the rest is in the panel it opens ([LeftClusterPanel]).
+ * a panel button, plus the direct Pages shortcut on paged notebooks; other controls are in the panel.
  */
 @Composable
 internal fun SideCluster(
@@ -185,8 +188,7 @@ internal fun SideCluster(
     notebookId: String,
     onOpenNotebook: (String) -> Unit,
     compact: Boolean = false,
-    /** "3 / 12 pages" under Pages in the portrait panel. */
-    pagesLabel: String? = null,
+    pagesOpen: Boolean = false,
 ) {
     var picking by remember { mutableStateOf(false) }
     var panel by remember { mutableStateOf(false) }
@@ -201,6 +203,8 @@ internal fun SideCluster(
                         Sym.Widgets, "Notebook tools", open = panel,
                         dot = (stylusOnly && !viewOnly) || (updateWaiting && !viewOnly),
                     ) { panel = !panel }
+                    // Pages is always one tap away, rather than hidden in Notebook tools.
+                    if (onPages != null) ClusterButton(Sym.GridView, "Pages", on = pagesOpen, onClick = onPages)
                 } else {
                     if (!viewOnly) {
                         ClusterButton(
@@ -209,7 +213,7 @@ internal fun SideCluster(
                             on = stylusOnly,
                         ) { onStylusOnly(!stylusOnly) }
                     }
-                    if (onPages != null) ClusterButton(Sym.GridView, "Pages", onClick = onPages)
+                    if (onPages != null) ClusterButton(Sym.GridView, "Pages", on = pagesOpen, onClick = onPages)
                     ClusterButton(Sym.Search, "Search this notebook", onClick = onSearch)
                     ClusterButton(Sym.AutoAwesome, "Summarize", onClick = onSummarize)
                     if (!viewOnly) {
@@ -225,8 +229,7 @@ internal fun SideCluster(
         if (compact && panel) {
             ClusterPanel(alignEnd = false, width = 296.dp, onDismiss = { panel = false }) {
                 LeftClusterPanel(
-                    viewOnly, stylusOnly, onStylusOnly, updateWaiting, pagesLabel,
-                    onPages = onPages?.let { f -> { panel = false; f() } },
+                    viewOnly, stylusOnly, onStylusOnly, updateWaiting,
                     onSearch = { panel = false; onSearch() },
                     onSummarize = { panel = false; onSummarize() },
                     onSettings = { panel = false; onSettings() },
@@ -394,11 +397,11 @@ private val PanelTitle = TextStyle(fontFamily = InterFamily, fontWeight = FontWe
 private val TileTitle = TextStyle(fontFamily = InterFamily, fontWeight = FontWeight.Medium, fontSize = 13.sp)
 private val PanelSub = TextStyle(fontFamily = InterFamily, fontWeight = FontWeight.Normal, fontSize = 11.sp)
 
-/** Left panel: Stylus only (not in view-only), Pages / Search / Summarize / Notes tiles, Settings. */
+/** Left panel: Stylus only (not in view-only), Search / Summarize / Notes, Settings. */
 @Composable
 private fun LeftClusterPanel(
-    viewOnly: Boolean, stylusOnly: Boolean, onStylusOnly: (Boolean) -> Unit, updateWaiting: Boolean, pagesLabel: String?,
-    onPages: (() -> Unit)?, onSearch: () -> Unit, onSummarize: () -> Unit, onSettings: () -> Unit,
+    viewOnly: Boolean, stylusOnly: Boolean, onStylusOnly: (Boolean) -> Unit, updateWaiting: Boolean,
+    onSearch: () -> Unit, onSummarize: () -> Unit, onSettings: () -> Unit,
     notebookId: String, onOpenNotebook: (String) -> Unit,
 ) {
     val c = Oi.colors
@@ -424,29 +427,13 @@ private fun LeftClusterPanel(
         }
     }
     var picking by remember { mutableStateOf(false) }
-    val tiles = buildList<@Composable (Modifier) -> Unit> {
-        if (onPages != null) add { m -> PanelTile(m, Sym.GridView, "Pages", pagesLabel ?: "Page manager", onPages) }
-        add { m -> PanelTile(m, Sym.Search, "Search", "Find in note", onSearch) }
-        add { m -> PanelTile(m, Sym.AutoAwesome, "Summarize", "AI summary", onSummarize) }
-        if (onPages != null) add { m ->
-            Box(m) {
-                PanelTile(Modifier.fillMaxWidth(), Sym.MenuBook, "Notes", "Switch note") { picking = true }
-                NotePickerMenu(notebookId, expanded = picking, onDismiss = { picking = false }, onPick = onOpenNotebook)
-            }
-        }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        PanelTile(Modifier.weight(1f), Sym.Search, "Search", "Find in note", onSearch)
+        PanelTile(Modifier.weight(1f), Sym.AutoAwesome, "Summarize", "AI summary", onSummarize)
     }
-    tiles.chunked(2).forEach { row ->
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            row.forEach { it(Modifier.weight(1f)) }
-            if (row.size == 1) Spacer(Modifier.weight(1f))
-        }
-    }
-    if (onPages == null) {
-        // Canvas (no Pages): Search + Summarize side by side, Notes as a full row under them.
-        Box {
-            PanelRow(Sym.MenuBook, "Notes", "Switch note", chevron = true) { picking = true }
-            NotePickerMenu(notebookId, expanded = picking, onDismiss = { picking = false }, onPick = onOpenNotebook)
-        }
+    Box {
+        PanelRow(Sym.MenuBook, "Notes", "Switch note", chevron = true) { picking = true }
+        NotePickerMenu(notebookId, expanded = picking, onDismiss = { picking = false }, onPick = onOpenNotebook)
     }
     if (!viewOnly) {
         CardDivider()
@@ -515,6 +502,8 @@ private fun PanelSwitchRow(sym: String, title: String, sub: String, on: Boolean,
 /** State and actions the toolbar needs. Grouped so the call site stays readable. */
 internal class ToolbarState(
     val tool: Tool, val onTool: (Tool) -> Unit,
+    /** The pen's hardware eraser is active without changing the intentional tool selection. */
+    val hardwareEraserActive: Boolean = false,
     val color: Color, val onColor: (Color) -> Unit,
     /** Preset pen colours; they follow the paper colour (light inks on dark paper). */
     val palette: List<Color>,
@@ -586,8 +575,11 @@ internal fun Toolbar(
             }
             BarDivider(vertical, dock = true)
 
-            // Tools in the user's order (Settings → Toolbar), hidden ones left out.
-            for (id in tools) {
+            // Keep the user's order; show a temporary eraser glyph if their toolbar normally hides
+            // the eraser. It disappears again when the hardware erase ends.
+            val displayTool = if (hardwareEraserActive) Tool.ERASER else tool
+            val displayedTools = if (hardwareEraserActive && ToolId.ERASER !in tools) tools + ToolId.ERASER else tools
+            for (id in displayedTools) {
                 val mode = id.canvasTool()
                 when (id) {
                     ToolId.CLIPBOARD -> {
@@ -625,7 +617,13 @@ internal fun Toolbar(
                         onRuler(ruler.copy(on = !ruler.on))
                         if (!ruler.on) onRulerBar(true)
                     }) { outline -> ToolGlyph(id, outline) }
-                    else -> ToolButton(id.label, selected = mode != null && tool == mode, onClick = { if (mode != null) onTool(mode) }) { outline ->
+                    else -> ToolButton(
+                        if (hardwareEraserActive && id == ToolId.ERASER) "Temporary hardware eraser" else id.label,
+                        selected = mode != null && displayTool == mode,
+                        // A temporarily shown hidden eraser is an indicator, not a way to
+                        // permanently select a tool the user excluded from their toolbar.
+                        onClick = { if (mode != null && id in tools) onTool(mode) },
+                    ) { outline ->
                         ToolGlyph(id, outline)
                     }
                 }
@@ -671,14 +669,19 @@ private fun ToolbarState.ToolGlyph(id: ToolId, outline: Color) {
 @Composable
 private fun ToolButton(label: String, selected: Boolean, onClick: () -> Unit, icon: @Composable (Color) -> Unit) {
     val c = Oi.colors
+    // The active ring and fill cross-fade rather than jumping when a hardware button is pressed.
+    val isSelected = selected
+    val background by animateColorAsState(if (selected) c.primarySoft else Color.Transparent, tween(110), label = "toolFill")
+    val border by animateColorAsState(if (selected) c.primary else Color.Transparent, tween(110), label = "toolRing")
+    val foreground by animateColorAsState(if (selected) c.onPrimarySoft else c.text, tween(110), label = "toolIcon")
     BarButton(
         onClick = onClick,
         name = label,
         modifier = Modifier
-            .then(if (selected) Modifier.background(c.primarySoft, CircleShape).border(1.dp, c.primary, CircleShape) else Modifier)
-            .semantics { contentDescription = label },
+            .background(background, CircleShape).border(1.dp, border, CircleShape)
+            .semantics { contentDescription = label; this.selected = isSelected },
     ) {
-        icon(if (selected) c.onPrimarySoft else c.text)
+        icon(foreground)
     }
 }
 

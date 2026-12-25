@@ -69,7 +69,7 @@ import kotlin.math.roundToInt
  *
  * Input:
  * - Stylus draws (or erases when the eraser tool, the pen's eraser end, or its side button is used).
- * - One finger draws too, unless "stylus only" is on; then it scrolls.
+ * - Fingers scroll by default; turning off "stylus only" explicitly also enables finger drawing.
  * - Two fingers always pan and pinch-zoom.
  */
 @SuppressLint("ViewConstructor")
@@ -147,13 +147,18 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     var eraserMode: EraserMode = EraserMode.PARTIAL
     var eraserSize: EraserSize = EraserSize.MEDIUM
     lateinit var brush: Brush
-    var stylusOnly: Boolean = false
+    var stylusOnly: Boolean = CanvasInputPolicy.DEFAULT_STYLUS_ONLY
+        set(value) {
+            if (field == value) return
+            field = value
+            redraw()
+        }
     var selectMode: SelectMode = SelectMode.FREEHAND
     /** View-only mode: nothing can be drawn, erased or selected; pen and fingers only scroll and zoom. */
     var viewOnly: Boolean = false
         set(value) {
             field = value
-            if (value) { clearSelection(); laserLayer.clear() }
+            if (value) { hardwareEraserFeedback.clear(); clearSelection(); laserLayer.clear() }
             rebuildRuler()
         }
 
@@ -164,6 +169,9 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     /** Layout changed: pages added/removed/reordered, or a template changed (needs saving). */
     var onStructureChanged: () -> Unit = {}
     var onHistoryChanged: (canUndo: Boolean, canRedo: Boolean) -> Unit = { _, _ -> }
+    /** Hardware eraser feedback only: never changes [tool] or the saved tool history. */
+    var onHardwareEraserChanged: (Boolean) -> Unit = {}
+    private val hardwareEraserFeedback = HardwareEraserFeedback { onHardwareEraserChanged(it) }
     /** Pan or zoom changed. */
     var onViewportChanged: () -> Unit = {}
     /** Selection appeared, changed, disappeared, or started/stopped being dragged. */
@@ -201,6 +209,12 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
 
     /** Lets a subclass take a touch first (e.g. dragging on the minimap). */
     protected open fun handleOverlayTouch(event: MotionEvent): Boolean = false
+
+    /** Navigation affordance drawn above the document; receives input before canvas tools. */
+    protected open fun handleFastScrollTouch(event: MotionEvent): Boolean = false
+
+    /** Paged canvases distinguish actual paper from the visible desk surrounding it. */
+    protected open fun isNavigationGutter(docX: Float, docY: Float): Boolean = false
 
     /** The user panned, zoomed or flung the view. */
     protected open fun onUserMovedViewport() {}
@@ -332,6 +346,42 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         offsetY = padTop - topDocY * scale
         offsetX = padLeft - leftDocX * scale
         clampViewport()
+    }
+
+    /** The free edges, excluding toolbars and other permanent editor chrome. */
+    protected val freeLeft get() = chrome.left
+    protected val freeRight get() = width - chrome.right
+    protected val fastScrollOnLeft get() = chrome.right > chrome.left
+
+    /** The thumb uses the same scroll range as clampViewport(), not an approximate page count. */
+    internal fun fastScrollMetrics(minimumThumbHeight: Float): FastScrollMetrics? {
+        scrollBounds(bounds)
+        val viewportHeight = height - padTop - padBottom
+        val contentHeight = bounds.height() * scale
+        val range = contentHeight - viewportHeight
+        if (range <= 0f) return null
+        val topOffset = padTop - bounds.top * scale
+        return FastScrollMetrics.create(
+            padTop, height - padBottom, viewportHeight, contentHeight,
+            (topOffset - offsetY) / range, minimumThumbHeight,
+        )
+    }
+
+    /** Starts intentional fast navigation without an ink gesture or pull-to-add-page. */
+    protected fun prepareFastScroll() {
+        scroller.forceFinished(true)
+        endPull(release = false)
+        fingerTaps.cancel()
+        removeCallbacks(longPress)
+        inProgressLayer.requestHandoff()
+    }
+
+    protected fun scrollVerticallyToFraction(fraction: Float) {
+        scrollBounds(bounds)
+        val range = (bounds.height() * scale - (height - padTop - padBottom)).coerceAtLeast(0f)
+        offsetY = padTop - bounds.top * scale - range * fraction.coerceIn(0f, 1f)
+        clampViewport()
+        notifyUserScroll()
     }
 
     // ---- Viewport (pan / zoom) ---------------------------------------------------------------
@@ -667,9 +717,6 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
 
     private val Mode.isSelecting get() = this == Mode.LASSO || this == Mode.MOVE || this == Mode.SCALE || this == Mode.ROTATE
 
-    /** Modes where the pen or finger is doing something (a palm or extra finger mustn't turn it into a zoom). */
-    private val Mode.isWorking get() = this == Mode.DRAW || this == Mode.ERASE || this == Mode.LASER || this == Mode.BLOCKED || isSelecting
-
     private var mode = Mode.IDLE
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
     private var activeStrokeId: InProgressStrokeId? = null
@@ -680,34 +727,115 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     private var velocityTracker: VelocityTracker? = null
     private val scroller = OverScroller(context)
 
+    // Rejected pointer IDs stay rejected until lift, even if the pen lifts first. Otherwise a
+    // resting palm could resume scrolling or trigger a tap without a new intentional touch.
+    private val ignoredTouchPointers = RejectedContacts()
+    private var fingerTapSuppressed = false
+
+    private fun acceptedIndices(event: MotionEvent, excludeIndex: Int = -1): List<Int> =
+        (0 until event.pointerCount).filter { it != excludeIndex && event.getPointerId(it) !in ignoredTouchPointers }
+
+    private fun rejectNewContact(event: MotionEvent): Boolean {
+        val index = event.actionIndex
+        val type = event.getToolType(index)
+        return CanvasInputPolicy.rejectTouch(
+            stylusOnly = stylusOnly,
+            stylus = isStylus(type),
+            mouse = type == MotionEvent.TOOL_TYPE_MOUSE,
+            penDown = (0 until event.pointerCount).any { it != index && isStylus(event.getToolType(it)) },
+            millisSincePen = event.eventTime - lastStylusTime,
+            touchMajorDp = event.getTouchMajor(index) / density,
+        )
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (crop != null) { handleCropTouch(event); return true }
-        if (watchFingerTaps(event)) return true
+        val action = event.actionMasked
+        if (action == MotionEvent.ACTION_CANCEL) hardwareEraserFeedback.clear()
+        if (action == MotionEvent.ACTION_DOWN) {
+            ignoredTouchPointers.clear()
+            fingerTapSuppressed = false
+            markTap = null
+            markGone = false
+            markPointer = MotionEvent.INVALID_POINTER_ID
+        }
+        if (action == MotionEvent.ACTION_POINTER_DOWN) fingerTapSuppressed = true
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+            val index = event.actionIndex
+            if (rejectNewContact(event)) {
+                ignoredTouchPointers.add(event.getPointerId(index))
+                fingerTapSuppressed = true
+                fingerTaps.cancel()
+                removeCallbacks(longPress)
+                return true
+            }
+            if (isStylus(event.getToolType(index))) {
+                lastStylusTime = event.eventTime
+                // Pen takes precedence over a finger on the glass, including during pan/zoom.
+                // Do not let those contacts re-enter a gesture once the pen lifts.
+                if (stylusOnly && action == MotionEvent.ACTION_POINTER_DOWN) {
+                    for (i in 0 until event.pointerCount) {
+                        if (!isStylus(event.getToolType(i))) ignoredTouchPointers.add(event.getPointerId(i))
+                    }
+                }
+            }
+        }
+        if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) &&
+            ignoredTouchPointers.remove(event.getPointerId(event.actionIndex))
+        ) {
+            fingerTaps.cancel()
+            return true
+        }
+        if (action == MotionEvent.ACTION_MOVE && ignoredTouchPointers.isNotEmpty() &&
+            (0 until event.pointerCount).none { event.getPointerId(it) !in ignoredTouchPointers }
+        ) return true
+        if (action == MotionEvent.ACTION_CANCEL) ignoredTouchPointers.clear()
+
+        if (action == MotionEvent.ACTION_DOWN && !isStylus(event.getToolType(event.actionIndex))) {
+            hardwareEraserFeedback.hover(false)
+        }
+        if (crop != null) { hardwareEraserFeedback.clear(); handleCropTouch(event); return true }
+        if (mode == Mode.IDLE && !rulerGesture && markTap == null && !markGone && handleFastScrollTouch(event)) {
+            hardwareEraserFeedback.clear()
+            return true
+        }
+        if (ignoredTouchPointers.isEmpty()) {
+            if (watchFingerTaps(event)) return true
+        } else {
+            fingerTaps.cancel()
+        }
         if (handleRulerTouch(event)) return true
-        if (handleTaskMarkTouch(event)) return true
-        if (mode == Mode.IDLE && handleOverlayTouch(event)) return true
+        if (handleTaskMarkTouch(event)) { hardwareEraserFeedback.clear(); return true }
+        if (mode == Mode.IDLE && handleOverlayTouch(event)) { hardwareEraserFeedback.clear(); return true }
         watchLongPress(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 scroller.forceFinished(true)
                 pullArmed = atBottomEnd()
-                if (!grabTextHandle(event)) beginSinglePointer(event, event.actionIndex)
+                if (stylusGutter(event, event.actionIndex) || !grabTextHandle(event)) {
+                    beginSinglePointer(event, event.actionIndex)
+                } else hardwareEraserFeedback.clear()
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
                 val newIsStylus = isStylus(event.getToolType(event.actionIndex))
                 when {
-                    // Pen touches down while a finger (likely a palm) is working: drop the finger's action.
-                    newIsStylus && !activeIsStylus && mode.isWorking -> {
+                    // Pen touches down during a finger action, pan, zoom, or after a rejected palm.
+                    newIsStylus && !activeIsStylus -> {
+                        scroller.forceFinished(true)
                         abortCurrent(event)
+                        endPull(release = false)
                         beginSinglePointer(event, event.actionIndex)
                     }
-                    // While the pen is down, ignore extra fingers (palm).
-                    activeIsStylus && mode.isWorking -> Unit
-                    else -> {
+                    // Every stylus action remains owned by the pen, including shapes and text.
+                    activeIsStylus && mode != Mode.IDLE -> Unit
+                    acceptedIndices(event).size >= 2 -> {
                         abortCurrent(event)
                         beginZoom(event)
+                    }
+                    else -> {
+                        abortCurrent(event)
+                        startPan(event, event.actionIndex)
                     }
                 }
             }
@@ -729,12 +857,12 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
 
             MotionEvent.ACTION_POINTER_UP -> {
                 if (mode == Mode.ZOOM) {
-                    if (event.pointerCount - 1 >= 2) {
-                        beginZoom(event, excludeIndex = event.actionIndex)
-                    } else {
+                    val remaining = acceptedIndices(event, excludeIndex = event.actionIndex)
+                    when {
+                        remaining.size >= 2 -> beginZoom(event, excludeIndex = event.actionIndex)
                         // One finger left: keep scrolling with it, never start drawing mid-gesture.
-                        val remaining = if (event.actionIndex == 0) 1 else 0
-                        startPan(event, remaining)
+                        remaining.size == 1 -> startPan(event, remaining.first())
+                        else -> { abortCurrent(event); endPull(release = false) }
                     }
                 } else if (event.getPointerId(event.actionIndex) == activePointerId) {
                     finishCurrent(event)
@@ -790,6 +918,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
                 removeCallbacks(longPress)
                 markTap = null
                 markGone = false
+                markPointer = MotionEvent.INVALID_POINTER_ID
                 abortCurrent(event)
                 endPull(release = false)
                 // The first finger may have rubbed something out before the second one landed.
@@ -805,17 +934,30 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         return false
     }
 
+    private fun stylusGutter(event: MotionEvent, index: Int): Boolean =
+        stylusOnly && isStylus(event.getToolType(index)) &&
+            isNavigationGutter(toDocX(event.getX(index)), toDocY(event.getY(index) + contentSlide))
+
     private fun beginSinglePointer(event: MotionEvent, index: Int) {
         val toolType = event.getToolType(index)
         val stylus = isStylus(toolType)
-        val sideButton = stylus && (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
-        val erase = tool == Tool.ERASER || toolType == MotionEvent.TOOL_TYPE_ERASER || sideButton
-        eraseWithTool = tool == Tool.ERASER && toolType != MotionEvent.TOOL_TYPE_ERASER && !sideButton
+        val hardwareErase = hardwareEraseRequested(event, index)
+        val erase = tool == Tool.ERASER || hardwareErase
+        eraseWithTool = tool == Tool.ERASER && !hardwareErase
         // Starting to write or erase puts a text selection away; scrolling keeps it.
-        if (!viewOnly && (stylus || !stylusOnly)) clearTextSelection()
+        val gutter = stylusGutter(event, index)
+        val navigationOnly = gutter || CanvasInputPolicy.pansInsteadOfInking(stylusOnly, stylus, viewOnly)
+        hardwareEraserFeedback.beginContact(!navigationOnly && hardwareErase)
+        if (!navigationOnly) clearTextSelection()
         when {
-            viewOnly -> { startPan(event, index); startLongPress(event, index) } // view-only: pen and finger just scroll
-            !stylus && stylusOnly -> { startPan(event, index); startLongPress(event, index) }
+            gutter -> {
+                // A drag beginning on the desk is navigation for its entire lifetime. No ink,
+                // object editing, long-press action or accidental pull-to-create-page.
+                pullArmed = false
+                fingerTapSuppressed = true
+                startPan(event, index)
+            }
+            navigationOnly -> { startPan(event, index); startLongPress(event, index) }
             erase -> startErase(event, index, stylus)
             tool == Tool.LASSO -> startSelectGesture(event, index, stylus)
             tool == Tool.SHAPE -> startShape(event, index, stylus)
@@ -1724,7 +1866,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     private fun startPan(event: MotionEvent, index: Int) {
         inProgressLayer.requestHandoff()
         activePointerId = event.getPointerId(index)
-        activeIsStylus = false
+        activeIsStylus = isStylus(event.getToolType(index))
         lastX = event.getX(index)
         lastY = event.getY(index)
         mode = Mode.PAN
@@ -1760,7 +1902,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     }
 
     private fun moveZoom(event: MotionEvent) {
-        if (event.pointerCount < 2) return
+        if (acceptedIndices(event).size < 2) return
         val (cx, cy, span) = twoFingerState(event, -1)
         // Keep the document point under the fingers fixed while scaling.
         val docX = toDocX(lastX)
@@ -1780,7 +1922,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     }
 
     private fun twoFingerState(event: MotionEvent, excludeIndex: Int): Triple<Float, Float, Float> {
-        val indices = (0 until event.pointerCount).filter { it != excludeIndex }.take(2)
+        val indices = acceptedIndices(event, excludeIndex).take(2)
         if (indices.size < 2) return Triple(event.getX(indices[0]), event.getY(indices[0]), 0f)
         val (a, b) = indices
         val cx = (event.getX(a) + event.getX(b)) / 2
@@ -1890,6 +2032,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     }
 
     private fun resetPointer() {
+        hardwareEraserFeedback.clear()
         mode = Mode.IDLE
         activePointerId = MotionEvent.INVALID_POINTER_ID
         activeStrokeId = null
@@ -2366,6 +2509,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         var l: Float, var t: Float, var r: Float, var b: Float,
     )
     private var crop: CropSession? = null
+    private var cropPointer = MotionEvent.INVALID_POINTER_ID
     private var cropHandle = 0 // 0 none, 1 TL, 2 TR, 3 BR, 4 BL, 5 L, 6 T, 7 R, 8 B, 9 move
     private var cropLastX = 0f
     private var cropLastY = 0f
@@ -2406,6 +2550,8 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     fun endCrop(commit: Boolean) {
         val c = crop ?: return
         crop = null
+        cropPointer = MotionEvent.INVALID_POINTER_ID
+        cropHandle = 0
         hiddenElements -= c.original.id
         val e = c.original
         if (commit && (c.l != e.cropLeft || c.t != e.cropTop || c.r != e.cropRight || c.b != e.cropBottom)) {
@@ -2443,9 +2589,16 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
 
     private fun handleCropTouch(event: MotionEvent) {
         val c = crop ?: return
-        val (lx, ly) = cropLocal(c, event.x, event.y)
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                val index = event.actionIndex
+                // Keep explicit cropping gestures, but ownership follows the pen if a hand
+                // was already touching the frame. Never follow pointer 0 blindly.
+                if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN &&
+                    cropPointer != MotionEvent.INVALID_POINTER_ID && cropPointer !in ignoredTouchPointers
+                ) return
+                cropPointer = event.getPointerId(index)
+                val (lx, ly) = cropLocal(c, event.getX(index), event.getY(index))
                 val tol = 24 * density / scale
                 val x0 = (c.l - 0.5f) * c.fullW; val x1 = (c.r - 0.5f) * c.fullW
                 val y0 = (c.t - 0.5f) * c.fullH; val y1 = (c.b - 0.5f) * c.fullH
@@ -2462,7 +2615,10 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
                 cropLastX = lx; cropLastY = ly
             }
             MotionEvent.ACTION_MOVE -> {
-                if (cropHandle == 0) return
+                if (cropHandle == 0 || cropPointer in ignoredTouchPointers) return
+                val index = event.findPointerIndex(cropPointer)
+                if (index < 0) return
+                val (lx, ly) = cropLocal(c, event.getX(index), event.getY(index))
                 val nx = lx / c.fullW + 0.5f
                 val ny = ly / c.fullH + 0.5f
                 val min = MIN_CROP
@@ -2484,7 +2640,12 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
                 cropLastX = lx; cropLastY = ly
                 redraw()
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> cropHandle = 0
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
+                if (event.actionMasked == MotionEvent.ACTION_CANCEL || event.getPointerId(event.actionIndex) == cropPointer) {
+                    cropHandle = 0
+                    cropPointer = MotionEvent.INVALID_POINTER_ID
+                }
+            }
         }
     }
 
@@ -3129,7 +3290,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     private var longPressX = 0f
     private var longPressY = 0f
     private var longPressMoved = false
-    private var lastStylusTime = 0L
+    private var lastStylusTime = -CanvasInputPolicy.PEN_HOVER_GRACE_MS - PEN_NEARBY_MS
     private var fingerDownX = 0f
     private var fingerDownY = 0f
 
@@ -3152,6 +3313,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     /** A link badge was tapped, at a screen point. */
     var onLinkMarkTap: (regionKey: String, mark: io.github.parthkinkar.openink.model.LinkMarkElement, x: Float, y: Float) -> Unit = { _, _, _, _ -> }
     private var markTap: (() -> Unit)? = null
+    private var markPointer = MotionEvent.INVALID_POINTER_ID
     private var markDownX = 0f
     private var markDownY = 0f
 
@@ -3231,6 +3393,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 val stylus = isStylus(event.getToolType(0))
+                if (stylusGutter(event, 0)) return false
                 if (!stylus && (stylusOnly || viewOnly)) return false // fingers scroll: taps come through watchLongPress
                 if (!viewOnly && (tool == Tool.LASSO || tool == Tool.TEXT)) return false
                 val mark = taskMarkAt(event.x, event.y)
@@ -3242,23 +3405,37 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
                     !viewOnly -> checklistAt(event.x, event.y)?.let { (key, box, start) -> { flipChecklist(key, box, start) } }
                     else -> null
                 } ?: return false
+                markPointer = event.getPointerId(0)
                 markDownX = event.x; markDownY = event.y
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
                 if (markTap == null) return markGone
-                if (hypot(event.x - markDownX, event.y - markDownY) > ViewConfiguration.get(context).scaledTouchSlop * 2) markTap = null.also { markGone = true }
+                val index = event.findPointerIndex(markPointer)
+                if (index < 0 || markPointer in ignoredTouchPointers ||
+                    hypot(event.getX(index) - markDownX, event.getY(index) - markDownY) > ViewConfiguration.get(context).scaledTouchSlop * 2
+                ) markTap = null.also { markGone = true }
                 return true
             }
-            MotionEvent.ACTION_UP -> {
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                if (event.getPointerId(event.actionIndex) != markPointer) return markTap != null || markGone
                 val hit = markTap
+                val gone = markGone
                 markTap = null
-                if (markGone) { markGone = false; return true }
+                markGone = false
+                markPointer = MotionEvent.INVALID_POINTER_ID
+                if (gone) return true
                 if (hit == null) return false
-                hit()
+                val canceled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    (event.flags and MotionEvent.FLAG_CANCELED) != 0
+                if (!canceled) hit()
                 return true
             }
-            MotionEvent.ACTION_CANCEL -> { val was = markTap != null || markGone; markTap = null; markGone = false; return was }
+            MotionEvent.ACTION_CANCEL -> {
+                val was = markTap != null || markGone
+                markTap = null; markGone = false; markPointer = MotionEvent.INVALID_POINTER_ID
+                return was
+            }
             else -> return markTap != null || markGone
         }
     }
@@ -3340,7 +3517,8 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
             }
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(longPress)
-                val quick = event.eventTime - event.downTime < ViewConfiguration.getLongPressTimeout()
+                val quick = !fingerTapSuppressed && event.eventTime - event.downTime < ViewConfiguration.getLongPressTimeout() &&
+                    (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || (event.flags and MotionEvent.FLAG_CANCELED) == 0)
                 if (mode == Mode.PAN && quick && !longPressMoved && hypot(event.x - longPressX, event.y - longPressY) <= ViewConfiguration.get(context).scaledTouchSlop) {
                     clearTextSelection()
                 }
@@ -3366,8 +3544,39 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         }
     }
 
+    private fun hardwareEraseRequested(event: MotionEvent, index: Int): Boolean {
+        val type = event.getToolType(index)
+        return type == MotionEvent.TOOL_TYPE_ERASER ||
+            (isStylus(type) && (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0)
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        // Some pens emit BUTTON_PRESS/RELEASE without moving the hovering tip.
+        if (event.pointerCount > 0 && isStylus(event.getToolType(0)) &&
+            (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS || event.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE) &&
+            mode == Mode.IDLE
+        ) {
+            hardwareEraserFeedback.hover(!viewOnly && hardwareEraseRequested(event, 0))
+        }
+        return super.dispatchGenericMotionEvent(event)
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) hardwareEraserFeedback.clear()
+    }
+
+    override fun onDetachedFromWindow() {
+        hardwareEraserFeedback.clear()
+        super.onDetachedFromWindow()
+    }
+
     override fun dispatchHoverEvent(event: MotionEvent): Boolean {
-        if (isStylus(event.getToolType(0))) {
+        if (event.pointerCount > 0 && isStylus(event.getToolType(0))) {
+            // Contact erasing is latched by beginSinglePointer, not by later button-state changes.
+            // Never flash an eraser while the existing pen contact is still writing a stroke.
+            if (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT) hardwareEraserFeedback.hover(false)
+            else if (mode == Mode.IDLE) hardwareEraserFeedback.hover(!viewOnly && hardwareEraseRequested(event, 0))
             lastStylusTime = event.eventTime
             removeCallbacks(longPress)
             // The laser's dot follows a hovering pen too, so it can point without touching.
@@ -3852,10 +4061,10 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         const val LONG_PRESS_SLACK_DP = 10f
         const val TEXT_HANDLE_DP = 9f
         const val TEXT_HANDLE_TOUCH_DP = 28f
-        const val PALM_DP = 40f
+        const val PALM_DP = CanvasInputPolicy.NEAR_PEN_TOUCH_MAJOR_DP
         const val PEN_NEARBY_MS = 1200L
         /** The pen was over the page this recently: it still is. */
-        const val PEN_HOVER_MS = 200L
+        const val PEN_HOVER_MS = CanvasInputPolicy.PEN_HOVER_GRACE_MS
         /** Broader touches than this aren't a tapping fingertip (about 11 mm). */
         const val TAP_FINGER_DP = 70f
         const val PAGE_SIDE_MARGIN_DP = 20f

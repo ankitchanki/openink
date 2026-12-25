@@ -55,6 +55,18 @@ private val DarkOi = OiColors(
     danger = Color(0xFFFF8A80), scrim = Color(0xA0000000),
 )
 
+// OLED-friendly app chrome. The main surfaces are truly black; controls, accent selection
+// fills and dividers remain distinct. This palette never changes a document's paper or ink.
+private val TrueBlackOi = DarkOi.copy(
+    bg = Color.Black,
+    sidebar = Color.Black,
+    card = Color.Black,
+    desk = Color.Black,
+    field = Color(0xFF111111),
+    outline = Color(0xFF383838),
+    textFaint = Color(0xFF85858B),
+)
+
 private val LightOi = OiColors(
     bg = Color(0xFFF3F4F8), sidebar = Color(0xFFFFFFFF), card = Color(0xFFFFFFFF), field = Color(0xFFE9EBF1),
     desk = Color(0xFFE7E9F0), outline = Color(0xFFDCDFE7),
@@ -118,7 +130,7 @@ object Oi {
     val colors: OiColors @Composable get() = LocalOi.current
 }
 
-private fun scheme(dark: Boolean, c: OiColors) = if (dark) darkColorScheme(
+private fun scheme(dark: Boolean, c: OiColors, trueBlack: Boolean) = if (dark) darkColorScheme(
     primary = c.primary, onPrimary = c.onPrimary,
     primaryContainer = c.primarySoft, onPrimaryContainer = c.onPrimarySoft,
     secondaryContainer = Color(0xFF3A3D4B),
@@ -127,7 +139,18 @@ private fun scheme(dark: Boolean, c: OiColors) = if (dark) darkColorScheme(
     surfaceContainerLowest = c.bg, surfaceContainerLow = Color(0xFF16171A), surfaceContainer = c.card,
     surfaceContainerHigh = Color(0xFF26272C), surfaceContainerHighest = c.field,
     outline = c.textFaint, outlineVariant = c.outline, error = c.danger,
-) else lightColorScheme(
+).let { darkScheme ->
+    // Material defaults (especially dialog elevation tints) would otherwise return a grey/purple surface.
+    if (trueBlack) darkScheme.copy(
+        surfaceTint = Color.Black,
+        surfaceDim = c.bg,
+        surfaceBright = c.card,
+        surfaceVariant = c.field,
+        surfaceContainerLow = c.bg,
+        surfaceContainerHigh = c.card,
+        secondaryContainer = c.field,
+    ) else darkScheme
+} else lightColorScheme(
     primary = c.primary, onPrimary = c.onPrimary,
     primaryContainer = c.primarySoft, onPrimaryContainer = c.onPrimarySoft,
     secondaryContainer = Color(0xFFE2E4F2),
@@ -162,16 +185,15 @@ private val AppTypography = Typography().run {
 }
 
 @Composable
-fun isDarkUi(mode: ThemeMode): Boolean = when (mode) {
-    ThemeMode.SYSTEM -> isSystemInDarkTheme()
-    ThemeMode.LIGHT -> false
-    ThemeMode.DARK -> true
-}
-
-@Composable
-fun OpeninkTheme(dark: Boolean, content: @Composable () -> Unit) {
-    val colors = if (dark) DarkOi else LightOi
+fun OpeninkTheme(mode: ThemeMode, content: @Composable () -> Unit) {
+    val dark = mode.isDark(isSystemInDarkTheme())
+    val trueBlack = mode == ThemeMode.TRUE_BLACK
+    val colors = when {
+        trueBlack -> TrueBlackOi
+        dark -> DarkOi
+        else -> LightOi
+    }
     CompositionLocalProvider(LocalDarkUi provides dark, LocalOi provides colors) {
-        MaterialTheme(colorScheme = scheme(dark, colors), typography = AppTypography, content = content)
+        MaterialTheme(colorScheme = scheme(dark, colors, trueBlack), typography = AppTypography, content = content)
     }
 }

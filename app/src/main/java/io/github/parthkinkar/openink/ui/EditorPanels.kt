@@ -17,6 +17,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import io.github.parthkinkar.openink.model.Page
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.isActive
@@ -144,7 +146,8 @@ private val thumbnailRenderer by lazy { Brushes.createOffscreenRenderer() }
 private val BookmarkRed = Color(0xFFE03131)
 
 /**
- * Page manager (page notebooks only): a thumbnail of every page, drawn as it scrolls into view.
+ * Docked page manager (page notebooks only): a single vertical column of thumbnails, drawn as
+ * it scrolls into view. The parent reserves space beside the canvas; this panel never overlays it.
  * Tap = go to that page. Each page has a bookmark ribbon (tap to set/clear) and a ⋮ menu: insert a
  * page before/after, duplicate, delete. A "New page" tile after the last page adds one at the end.
  * Press and hold a page, then drag, to move it. The header's
@@ -157,17 +160,19 @@ private val BookmarkRed = Color(0xFFE03131)
 fun PageManagerPanel(
     canvas: PagedCanvasView,
     onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+    viewportRevision: Int,
+    structureRevision: Int,
+    editable: Boolean,
+    thumbnailRevision: (String) -> Int,
     /** Export these pages (the editor shows the export dialog). */
     onExportPages: (Set<String>) -> Unit = {},
 ) {
-    var pages by remember { mutableStateOf(canvas.pageList()) }
-    fun currentPageId() = canvas.pageList().getOrNull(canvas.currentPageIndex())?.id
-    var currentId by remember { mutableStateOf(currentPageId()) }
+    var pages by remember(canvas) { mutableStateOf(canvas.pageList()) }
+    val currentId = viewportRevision.let { pages.getOrNull(canvas.currentPageIndex())?.id }
     fun refresh() {
         pages = canvas.pageList()
-        currentId = currentPageId()
     }
-    val editable = !canvas.viewOnly
     var bookmarkedOnly by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf<Page?>(null) }
     val bookmarkCount = pages.count { it.bookmarked }
@@ -192,9 +197,28 @@ fun PageManagerPanel(
     var pointer by remember { mutableStateOf(Offset.Zero) }
     var grab by remember { mutableStateOf(Offset.Zero) }
     val canDrag = editable && !bookmarkedOnly && !selecting
+    LaunchedEffect(structureRevision) {
+        // If the still-interactive canvas changes structure during a drag, discard the stale order.
+        // Ordinary in-panel actions have already finished their drag before this effect runs.
+        dragId = null
+        dragOrder = null
+        refresh()
+        picked = picked.intersect(pages.map { it.id }.toSet())
+    }
+
 
     val shown = dragOrder ?: if (bookmarkedOnly) pages.filter { it.bookmarked } else pages
     val numbers = remember(pages, dragOrder) { (dragOrder ?: pages).withIndex().associate { it.value.id to it.index + 1 } }
+
+    // Follow a page change in the canvas without stealing the user's manual thumbnail scrolling.
+    LaunchedEffect(currentId, bookmarkedOnly) {
+        if (!selecting && dragId == null) {
+            val target = shown.indexOfFirst { it.id == currentId }
+            if (target >= 0 && gridState.layoutInfo.visibleItemsInfo.none { it.key == currentId }) {
+                gridState.scrollToItem(target)
+            }
+        }
+    }
 
     /**
      * While dragging: moves the dragged page to the place of the card under the finger (or to the
@@ -275,37 +299,47 @@ fun PageManagerPanel(
     }
 
     val c = Oi.colors
-    OverlayPanel(
-        if (selecting) "${picked.size} selected" else "Pages (${pages.size})",
-        onClose,
-        actions = {
-            HeaderPill(
-                label = if (selecting) "Done" else "Select",
-                sym = Sym.CheckCircle,
-                active = selecting,
-                outlined = false,
-                onClick = { if (selecting) endSelecting() else selecting = true },
-            )
-            HeaderPill(
-                label = "Bookmarked ($bookmarkCount)",
-                sym = Sym.Bookmark,
-                active = bookmarkedOnly,
-                outlined = true,
-                onClick = { bookmarkedOnly = !bookmarkedOnly },
-            )
-        },
+    BackHandler(onBack = onClose)
+    BackHandler(enabled = selecting, onBack = ::endSelecting)
+    Surface(
+        modifier = modifier,
+        color = c.card,
+        contentColor = c.text,
+        border = androidx.compose.foundation.BorderStroke(1.dp, c.outline),
     ) {
-      // Registered after the panel's own Back handler, so Back leaves select mode first.
-      BackHandler(enabled = selecting, onBack = ::endSelecting)
       Column(Modifier.fillMaxSize()) {
-        if (canDrag || selecting) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 8.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
-                if (selecting) "Tap pages to select them" else "Press and hold a page, then drag to move it",
-                style = OiType.Meta,
-                color = c.textMuted,
-                modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 12.dp),
+                if (selecting) "${picked.size} selected" else "Pages (${pages.size})",
+                style = OiType.Button, color = c.text, maxLines = 1,
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+            )
+            OiIconButton(Sym.Close, "Close Pages", onClose, size = 36.dp, iconSize = 18.dp, background = Color.Transparent)
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OiIconButton(
+                Sym.CheckCircle, if (selecting) "Finish page selection" else "Select pages",
+                { if (selecting) endSelecting() else selecting = true },
+                size = 40.dp, filled = selecting,
+                background = if (selecting) c.primarySoft else c.field,
+                tint = if (selecting) c.onPrimarySoft else c.textMuted,
+            )
+            OiIconButton(
+                Sym.Bookmark, if (bookmarkedOnly) "Show all pages" else "Show bookmarked pages ($bookmarkCount)",
+                { bookmarkedOnly = !bookmarkedOnly },
+                size = 40.dp, filled = bookmarkedOnly,
+                background = if (bookmarkedOnly) c.primarySoft else c.field,
+                tint = if (bookmarkedOnly) c.onPrimarySoft else c.textMuted,
             )
         }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(c.outline))
         if (bookmarkedOnly && shown.isEmpty()) {
             Column(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 30.dp),
@@ -315,29 +349,28 @@ fun PageManagerPanel(
                 Box(Modifier.size(56.dp).clip(CircleShape).background(c.field), contentAlignment = Alignment.Center) {
                     SymIcon(Sym.Bookmark, size = 24.dp, tint = c.textMuted)
                 }
-                Text("No bookmarked pages yet", style = OiType.DialogTitle.copy(fontSize = 17.sp), color = c.text)
-                Text("Tap the bookmark on a page to add one.", style = OiType.Body.copy(fontSize = 13.5.sp), color = c.textMuted)
+                Text("No bookmarks", style = OiType.Button, color = c.text)
+                Text("Tap a page's bookmark to add it.", style = OiType.Meta, color = c.textMuted)
             }
         }
         LazyVerticalGrid(
-            columns = GridCells.Adaptive(170.dp),
+            columns = GridCells.Fixed(1),
             state = gridState,
             modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 14.dp, bottom = 24.dp),
-            horizontalArrangement = Arrangement.spacedBy(18.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             items(shown, key = { it.id }) { page ->
                 val number = numbers[page.id] ?: 0
                 val dragging = page.id == dragId
-                val thumbnail by produceState<ImageBitmap?>(null, page.id) {
+                val thumbnail by produceState<ImageBitmap?>(null, page.id, page.style, page.pdf, thumbnailRevision(page.id)) {
                     val job = canvas.pageThumbnailJob(page.id) ?: return@produceState
                     value = withContext(thumbnailThread) { job(thumbnailRenderer, 300).asImageBitmap() }
                 }
                 val isPicked = page.id in picked
                 val isCurrent = page.id == currentId
                 // Outline: the picked pages in select mode, otherwise the page in view.
-                val selected = if (selecting) isPicked else isCurrent
+                val pageSelected = if (selecting) isPicked else isCurrent
                 Box(
                     Modifier
                         .then(if (dragging) Modifier else Modifier.animateItem())
@@ -386,7 +419,7 @@ fun PageManagerPanel(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         val coverShape = RoundedCornerShape(16.dp)
-                        val ring = selected || dragging
+                        val ring = pageSelected || dragging
                         Box(
                             Modifier
                                 .fillMaxWidth()
@@ -395,12 +428,13 @@ fun PageManagerPanel(
                                 .clip(coverShape)
                                 .background(c.desk)
                                 .border(if (ring) 2.5.dp else 1.dp, if (ring) c.primary else c.outline, coverShape)
+                                .semantics { this.selected = pageSelected }
                                 .clickable(enabled = dragId == null) {
                                     if (selecting) {
                                         picked = if (isPicked) picked - page.id else picked + page.id
                                     } else {
                                         canvas.goToPage(number - 1)
-                                        onClose()
+                                        // Stay open so the next page is also one tap away.
                                     }
                                 },
                         ) {
@@ -429,27 +463,18 @@ fun PageManagerPanel(
                                 selecting -> OiTick(isPicked, Modifier.align(Alignment.TopStart).padding(10.dp))
                             }
                         }
-                        // Footer: page number (and "Current"), centred; the ⋮ menu on the right.
+                        // Footer: current-page dot and page number; the ⋮ menu on the right.
                         Row(Modifier.fillMaxWidth().height(28.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Spacer(Modifier.width(28.dp))
                             Row(
                                 Modifier.weight(1f),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    "$number",
+                                    if (isCurrent) "• $number" else "$number",
                                     style = OiType.Button.copy(fontSize = 13.5.sp, fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold),
                                     color = if (isCurrent) c.primary else c.text,
                                 )
-                                if (isCurrent) {
-                                    Box(
-                                        Modifier.height(20.dp).clip(RoundedCornerShape(10.dp)).background(c.primarySoft).padding(horizontal = 8.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text("Current", style = OiType.Button.copy(fontSize = 11.sp), color = c.onPrimarySoft)
-                                    }
-                                }
                             }
                             if (editable && !selecting && !dragging) {
                                 PageActionsMenu(
@@ -491,14 +516,14 @@ fun PageManagerPanel(
                             Box(Modifier.size(44.dp).clip(CircleShape).background(c.primarySoft), contentAlignment = Alignment.Center) {
                                 SymIcon(Sym.Add, size = 24.dp, tint = c.onPrimarySoft)
                             }
-                            Text("New page", style = OiType.Button.copy(fontSize = 13.5.sp), color = c.textMuted)
+                            Text("New page", style = OiType.Meta, color = c.textMuted)
                         }
                     }
                 }
             }
         }
         if (selecting) {
-            SelectionActionBar(
+            DockedSelectionActionBar(
                 count = picked.size,
                 allPicked = shown.isNotEmpty() && shown.all { it.id in picked },
                 editable = editable,
@@ -559,32 +584,6 @@ fun PageManagerPanel(
 /** Width : height of a page card's cover (198 × 236 in the design). */
 private const val CoverRatio = 198f / 236f
 
-/** Header pill of the page manager ("Select" / "Done", "Bookmarked (3)"): tinted with a ring when on. */
-@Composable
-private fun HeaderPill(label: String, sym: String, active: Boolean, outlined: Boolean, onClick: () -> Unit) {
-    val c = Oi.colors
-    val shape = RoundedCornerShape(18.dp)
-    Row(
-        Modifier
-            .height(36.dp)
-            .clip(shape)
-            .background(if (active) c.primarySoft else if (outlined) Color.Transparent else c.field)
-            .then(if (active) Modifier.border(1.dp, c.primary, shape) else if (outlined) Modifier.border(1.dp, c.outline, shape) else Modifier)
-            .clickable(onClick = onClick)
-            .padding(start = 12.dp, end = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        SymIcon(sym, size = if (outlined) 17.dp else 18.dp, tint = if (active) c.onPrimarySoft else c.textMuted, filled = active)
-        Text(
-            label,
-            style = if (outlined && !active) OiType.Label.copy(fontSize = 13.sp) else OiType.Button.copy(fontSize = if (outlined) 13.sp else 13.5.sp),
-            color = if (active) c.onPrimarySoft else c.text,
-            maxLines = 1,
-        )
-    }
-}
-
 /** A rounded tile with a dashed border: the drop slot while dragging, and the "New page" card. */
 @Composable
 private fun DashedTile(modifier: Modifier, fill: Color, stroke: Color, width: androidx.compose.ui.unit.Dp) {
@@ -621,30 +620,9 @@ private fun MovingChip(number: Int, modifier: Modifier) {
     }
 }
 
-/** A pill button of the select-mode bar (44 dp). */
+/** Compact select-mode controls preserve all existing bulk actions within the narrow dock. */
 @Composable
-private fun BarPill(
-    label: String,
-    sym: String,
-    onClick: () -> Unit,
-    enabled: Boolean = true,
-    background: Color = Oi.colors.field,
-    tint: Color = Oi.colors.text,
-    iconTint: Color = Oi.colors.textMuted,
-    trailing: String? = null,
-    padding: PaddingValues = PaddingValues(start = 16.dp, end = 18.dp),
-) {
-    val alpha = if (enabled) 1f else 0.4f
-    OiPill(onClick, background = background, height = 44.dp, padding = padding, enabled = enabled) {
-        SymIcon(sym, size = 20.dp, tint = iconTint.copy(alpha = alpha))
-        Text(label, style = OiType.Button.copy(fontSize = 14.sp), color = tint.copy(alpha = alpha), maxLines = 1)
-        if (trailing != null) SymIcon(trailing, size = 18.dp, tint = iconTint.copy(alpha = alpha), modifier = Modifier.padding(start = 0.dp))
-    }
-}
-
-/** Bottom bar of select mode: select all/none, then Move ▾, Delete and Export for the picked pages. */
-@Composable
-private fun SelectionActionBar(
+private fun DockedSelectionActionBar(
     count: Int,
     allPicked: Boolean,
     editable: Boolean,
@@ -658,38 +636,32 @@ private fun SelectionActionBar(
 ) {
     val c = Oi.colors
     Box(Modifier.fillMaxWidth().height(1.dp).background(c.outline))
-    Row(
-        Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 14.dp, bottom = 16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    Column(
+        Modifier.fillMaxWidth().padding(6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        BarPill(if (allPicked) "Select none" else "Select all", Sym.SelectAll, { onPickAll(!allPicked) })
-        if (!editable) {
-            // Move and Delete are hidden in view-only; say why, so they don't look missing.
-            SymIcon(Sym.Visibility, size = 18.dp, tint = c.textMuted)
-            Text(
-                "View only: turn it off (eye button) to move or delete pages",
-                style = OiType.Meta,
-                color = c.textMuted,
-                modifier = Modifier.weight(1f),
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)) {
+            OiIconButton(Sym.SelectAll, if (allPicked) "Select none" else "Select all", { onPickAll(!allPicked) }, size = 40.dp)
+            OiIconButton(
+                Sym.IosShare, "Export selected pages", onExport, size = 40.dp,
+                enabled = count > 0, background = c.primary, tint = c.onPrimary,
             )
-        } else {
-            Spacer(Modifier.weight(1f))
-            var moveOpen by remember { mutableStateOf(false) }
-            Box {
-                BarPill("Move", Sym.DriveFileMove, { moveOpen = true }, enabled = count > 0, trailing = Sym.ExpandMore,
-                    padding = PaddingValues(start = 16.dp, end = 14.dp))
-                OiMenu(expanded = moveOpen, onDismiss = { moveOpen = false }, width = 216.dp) {
-                    OiMenuLabel(if (count == 1) "Move 1 page" else "Move $count pages")
-                    OiMenuItem("Move to start", Sym.VerticalAlignTop, { moveOpen = false; onMoveToStart() })
-                    OiMenuItem("Move to end", Sym.VerticalAlignBottom, { moveOpen = false; onMoveToEnd() })
-                    OiMenuItem("Move after page…", Sym.FormatListNumbered, { moveOpen = false; onMoveAfter() })
-                }
-            }
-            BarPill("Delete", Sym.Delete, onDelete, enabled = canDelete, tint = c.danger, iconTint = c.danger)
         }
-        BarPill("Export", Sym.IosShare, onExport, enabled = count > 0, background = c.primary, tint = c.onPrimary, iconTint = c.onPrimary,
-            padding = PaddingValues(start = 18.dp, end = 22.dp))
+        if (editable) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)) {
+                var moveOpen by remember { mutableStateOf(false) }
+                Box {
+                    OiIconButton(Sym.DriveFileMove, "Move selected pages", { moveOpen = true }, size = 40.dp, enabled = count > 0)
+                    OiMenu(expanded = moveOpen, onDismiss = { moveOpen = false }, width = 216.dp) {
+                        OiMenuLabel(if (count == 1) "Move 1 page" else "Move $count pages")
+                        OiMenuItem("Move to start", Sym.VerticalAlignTop, { moveOpen = false; onMoveToStart() })
+                        OiMenuItem("Move to end", Sym.VerticalAlignBottom, { moveOpen = false; onMoveToEnd() })
+                        OiMenuItem("Move after page…", Sym.FormatListNumbered, { moveOpen = false; onMoveAfter() })
+                    }
+                }
+                OiIconButton(Sym.Delete, "Delete selected pages", onDelete, size = 40.dp, enabled = canDelete, tint = c.danger)
+            }
+        }
     }
 }
 

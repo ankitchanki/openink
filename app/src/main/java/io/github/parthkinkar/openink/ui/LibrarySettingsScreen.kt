@@ -597,7 +597,7 @@ private fun CategoryBody(
                             options = ThemeMode.entries.map { it.label },
                             selected = ThemeMode.entries.indexOf(settings.theme),
                             fontSize = 13.5f,
-                            hint = "Paper keeps its colour; toggle dark paper with the moon button inside a notebook.",
+                            hint = "Black uses a true black (AMOLED) app background; Dark keeps charcoal. Paper keeps its colour. Toggle dark paper with the moon button inside a notebook.",
                             highlighted = highlightedId == "appearance_theme",
                             onSelect = { repo.setTheme(ThemeMode.entries[it]) },
                         )
@@ -1148,7 +1148,7 @@ private fun rememberPrivacyServices(settings: AppSettings, app: OpeninkApp): Lis
 }
 
 private fun settingsSearchIndex(): List<SettingsSearchEntry> = listOf(
-    SettingsSearchEntry("appearance_theme", "Theme", "Appearance", SettingsCategory.APPEARANCE, "system light dark mode colour"),
+    SettingsSearchEntry("appearance_theme", "Theme", "Appearance", SettingsCategory.APPEARANCE, "system light dark mode colour true black amoled oled"),
     SettingsSearchEntry("appearance_awake", "Keep the screen awake", "Appearance", SettingsCategory.APPEARANCE, "dim lock battery"),
     SettingsSearchEntry("appearance_darken_pics", "Darken pictures in night mode", "Appearance", SettingsCategory.APPEARANCE, "dark paper invert images"),
     SettingsSearchEntry("appearance_night_black", "Black background in night mode", "Appearance", SettingsCategory.APPEARANCE, "dark paper amoled oled pure"),

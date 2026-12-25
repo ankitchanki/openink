@@ -35,7 +35,6 @@ import io.github.parthkinkar.openink.ui.SettingsPanel
 import io.github.parthkinkar.openink.ui.LibrarySettingsScreen
 import io.github.parthkinkar.openink.ui.SettingsPage
 import io.github.parthkinkar.openink.ui.OpeninkTheme
-import io.github.parthkinkar.openink.ui.isDarkUi
 
 class MainActivity : ComponentActivity() {
 
@@ -142,7 +141,7 @@ class MainActivity : ComponentActivity() {
                 io.github.parthkinkar.openink.ui.LocalPalettes provides palettes,
                 io.github.parthkinkar.openink.ui.LocalFocusCounts provides focusCounts,
             ) {
-            OpeninkTheme(dark = isDarkUi(settings.theme)) {
+            OpeninkTheme(mode = settings.theme) {
                 // The settings panel floats over whichever screen is open.
                 var showSettings by rememberSaveable { mutableStateOf(false) }
                 // The library's settings are a full-screen page with sub-pages (AI models).

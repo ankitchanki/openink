@@ -23,7 +23,21 @@ import io.github.parthkinkar.openink.model.PageTemplate
 import io.github.parthkinkar.openink.storage.PageStyleJson
 import org.json.JSONObject
 
-enum class ThemeMode(val label: String) { SYSTEM("System"), LIGHT("Light"), DARK("Dark") }
+/** App chrome only: document night mode and paper colours are separate preferences. */
+enum class ThemeMode(val label: String) {
+    SYSTEM("System"), LIGHT("Light"), DARK("Dark"), TRUE_BLACK("Black");
+
+    fun isDark(systemDark: Boolean): Boolean = when (this) {
+        SYSTEM -> systemDark
+        LIGHT -> false
+        DARK, TRUE_BLACK -> true
+    }
+
+    companion object {
+        /** Existing saved SYSTEM/LIGHT/DARK values keep their original meaning. */
+        fun fromStored(name: String?): ThemeMode = entries.firstOrNull { it.name == name } ?: SYSTEM
+    }
+}
 
 /** How the library shows folders and notebooks. */
 enum class LibraryView { GRID, LIST }
@@ -210,7 +224,7 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
         val saved = this[keyOrder].orEmpty().split(',').mapNotNull { name -> ToolId.entries.firstOrNull { it.name == name } }
         val order = (saved + ToolId.entries.filter { it !in saved }).distinct()
         return AppSettings(
-            theme = ThemeMode.entries.firstOrNull { it.name == this[keyTheme] } ?: ThemeMode.SYSTEM,
+            theme = ThemeMode.fromStored(this[keyTheme]),
             toolbarPosition = ToolbarPosition.entries.firstOrNull { it.name == this[keyToolbar] } ?: ToolbarPosition.TOP,
             toolOrder = order,
             hiddenTools = this[keyHidden].orEmpty().split(',')

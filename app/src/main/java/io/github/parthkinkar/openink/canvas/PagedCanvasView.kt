@@ -10,6 +10,7 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.view.MotionEvent
 import androidx.ink.rendering.android.canvas.CanvasStrokeRenderer
 import androidx.ink.strokes.Stroke
 import io.github.parthkinkar.openink.model.Element
@@ -425,6 +426,13 @@ class PagedCanvasView(context: Context) : InkSurfaceView(context) {
     override fun regionForNewStroke(docX: Float, docY: Float) =
         if (pages.isEmpty()) null else access(pageIndexAt(docY))
 
+    override fun isNavigationGutter(docX: Float, docY: Float): Boolean {
+        if (pages.isEmpty()) return false
+        val i = pageIndexAt(docY)
+        val style = pages[i].page.style
+        return !inPage(docX, docY, lefts[i], tops[i], style.width, style.height)
+    }
+
     override fun regionsIn(left: Float, top: Float, right: Float, bottom: Float): List<RegionAccess> {
         if (pages.isEmpty()) return emptyList()
         return (pageIndexAt(top)..pageIndexAt(bottom)).mapNotNull(::access)
@@ -527,7 +535,7 @@ class PagedCanvasView(context: Context) : InkSurfaceView(context) {
     private val pullPath = android.graphics.Path()
 
     /** The 2.0 theme colours the overlay needs (the view has no Compose theme). */
-    private class PullColors(
+    private data class PullColors(
         val card: Int, val outline: Int, val text: Int, val textMuted: Int, val textFaint: Int,
         val primary: Int, val onPrimary: Int, val primarySoft: Int, val onPrimarySoft: Int,
     )
@@ -535,15 +543,138 @@ class PagedCanvasView(context: Context) : InkSurfaceView(context) {
         0xFF1C1D22.toInt(), 0xFF2D2F37.toInt(), 0xFFEDEEF3.toInt(), 0xFF9C9FAD.toInt(), 0xFF6C6F7C.toInt(),
         0xFF8FA3FF.toInt(), 0xFF0D1850.toInt(), 0xFF262F5E.toInt(), 0xFFD9DFFF.toInt(),
     )
+    // Pull-to-add is view-rendered UI, so use the matching OLED palette when the editor
+    // supplies a true-black desk. Page painting and document night mode remain untouched.
+    private val pullBlack = pullDark.copy(
+        card = 0xFF000000.toInt(), outline = 0xFF383838.toInt(), textFaint = 0xFF85858B.toInt(),
+    )
     private val pullLight = PullColors(
         0xFFFFFFFF.toInt(), 0xFFDCDFE7.toInt(), 0xFF14151A.toInt(), 0xFF5C606E.toInt(), 0xFF8B8F9C.toInt(),
         0xFF3B5BDB.toInt(), 0xFFFFFFFF.toInt(), 0xFFE1E6FF.toInt(), 0xFF1D2E85.toInt(),
     )
 
+    // ---- Fast vertical navigation -------------------------------------------------------------
+
+    private val fastThumb = RectF()
+    private val fastPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var fastPointer = MotionEvent.INVALID_POINTER_ID
+    private var fastPointerStylus = false
+    private var fastGrabOffset = 0f
+
+    private fun fastThumbMetrics(): FastScrollMetrics? {
+        if ((!stylusOnly && fastPointer == MotionEvent.INVALID_POINTER_ID) || pages.isEmpty() || pull > 0f || isCropping) return null
+        val metrics = fastScrollMetrics(48 * density) ?: return null
+        val thumbWidth = 24 * density
+        val edge = 4 * density
+        if (freeRight - freeLeft < thumbWidth * 3) return null
+        val left = if (fastScrollOnLeft) freeLeft + edge else freeRight - edge - thumbWidth
+        fastThumb.set(left, metrics.thumbTop, left + thumbWidth, metrics.thumbBottom)
+        return metrics
+    }
+
+    private fun drawFastScroll(canvas: Canvas) {
+        fastThumbMetrics() ?: return
+        val d = density
+        val colors = when {
+            darkDesk && deskArgb == 0xFF000000.toInt() -> pullBlack
+            darkDesk -> pullDark
+            else -> pullLight
+        }
+        val dragging = fastPointer != MotionEvent.INVALID_POINTER_ID
+        val radius = 8 * d
+        fastPaint.color = if (dragging) colors.primary else colors.card
+        fastPaint.style = Paint.Style.FILL
+        canvas.drawRoundRect(fastThumb, radius, radius, fastPaint)
+        fastPaint.color = colors.outline
+        fastPaint.style = Paint.Style.STROKE
+        fastPaint.strokeWidth = d
+        canvas.drawRoundRect(fastThumb, radius, radius, fastPaint)
+        fastPaint.color = if (dragging) colors.onPrimary else colors.textMuted
+        fastPaint.strokeWidth = 1.5f * d
+        fastPaint.strokeCap = Paint.Cap.ROUND
+        for (i in -1..1) {
+            val cy = fastThumb.centerY() + i * 4 * d
+            canvas.drawLine(fastThumb.centerX() - 4 * d, cy, fastThumb.centerX() + 4 * d, cy, fastPaint)
+        }
+        fastPaint.strokeCap = Paint.Cap.BUTT
+        if (dragging) {
+            // A compact current-page badge, inside the workspace next to the moving thumb.
+            fastPaint.style = Paint.Style.FILL
+            fastPaint.textSize = 12 * resources.displayMetrics.scaledDensity
+            fastPaint.typeface = Typeface.DEFAULT_BOLD
+            val label = "${currentPageIndex() + 1} / ${pageCount()}"
+            val labelWidth = fastPaint.measureText(label) + 16 * d
+            val labelLeft = if (fastScrollOnLeft) fastThumb.right + 6 * d else fastThumb.left - 6 * d - labelWidth
+            val cy = fastThumb.centerY()
+            fastPaint.color = colors.card
+            canvas.drawRoundRect(labelLeft, cy - 14 * d, labelLeft + labelWidth, cy + 14 * d, 6 * d, 6 * d, fastPaint)
+            fastPaint.color = colors.text
+            fastPaint.textAlign = Paint.Align.CENTER
+            canvas.drawText(label, labelLeft + labelWidth / 2, cy - (fastPaint.ascent() + fastPaint.descent()) / 2, fastPaint)
+            fastPaint.textAlign = Paint.Align.LEFT
+        }
+    }
+
+    private fun endFastScroll() {
+        fastPointer = MotionEvent.INVALID_POINTER_ID
+        fastPointerStylus = false
+        redraw()
+    }
+
+    override fun handleFastScrollTouch(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        val index = event.actionIndex
+        val type = event.getToolType(index)
+        val stylus = type == MotionEvent.TOOL_TYPE_STYLUS || type == MotionEvent.TOOL_TYPE_ERASER
+
+        // A fresh gesture also recovers if the view was detached during a drag.
+        if (action == MotionEvent.ACTION_DOWN && fastPointer != MotionEvent.INVALID_POINTER_ID) endFastScroll()
+        if (fastPointer != MotionEvent.INVALID_POINTER_ID) {
+            when (action) {
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (stylus && !fastPointerStylus) endFastScroll()
+                    else return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val active = event.findPointerIndex(fastPointer)
+                    val metrics = fastThumbMetrics()
+                    if (active >= 0 && metrics != null) {
+                        scrollVerticallyToFraction(metrics.fractionForDrag(event.getY(active), fastGrabOffset))
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                    if (event.getPointerId(index) == fastPointer) endFastScroll()
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> { endFastScroll(); return true }
+                else -> return true
+            }
+        }
+        // A fresh down must land on the visible thumb itself, not merely near the screen edge.
+        // Allow pen takeover on pointer-down after a resting hand was rejected.
+        if (action != MotionEvent.ACTION_DOWN && !(action == MotionEvent.ACTION_POINTER_DOWN && stylus)) return false
+        val metrics = fastThumbMetrics() ?: return false
+        val x = event.getX(index)
+        val y = event.getY(index)
+        if (!fastThumb.contains(x, y)) return false
+        fastPointer = event.getPointerId(index)
+        fastPointerStylus = stylus
+        fastGrabOffset = y - metrics.thumbTop
+        prepareFastScroll()
+        redraw()
+        return true
+    }
+
     override fun drawOverlay(canvas: Canvas) {
+        drawFastScroll(canvas)
         if (pull <= 0f || pages.isEmpty()) { pullWasReady = false; return }
         val d = density
-        val c = if (darkDesk) pullDark else pullLight
+        val c = when {
+            darkDesk && deskArgb == 0xFF000000.toInt() -> pullBlack
+            darkDesk -> pullDark
+            else -> pullLight
+        }
         val progress = (pull / pullToAdd).coerceIn(0f, 1f)
         val ready = progress >= 1f
         val almost = progress >= 0.8f

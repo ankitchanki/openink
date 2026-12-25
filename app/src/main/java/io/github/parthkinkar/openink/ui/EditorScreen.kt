@@ -8,7 +8,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Box
@@ -45,6 +44,7 @@ import io.github.parthkinkar.openink.canvas.TextMeasure
 import io.github.parthkinkar.openink.model.ShapeKind
 import io.github.parthkinkar.openink.model.TextElement
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -61,6 +61,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -82,6 +83,7 @@ import io.github.parthkinkar.openink.OpeninkApp
 import io.github.parthkinkar.openink.StylusButtons
 import io.github.parthkinkar.openink.canvas.AssetCache
 import io.github.parthkinkar.openink.canvas.Brushes
+import io.github.parthkinkar.openink.canvas.CanvasInputPolicy
 import io.github.parthkinkar.openink.canvas.EraserMode
 import io.github.parthkinkar.openink.canvas.EraserSize
 import io.github.parthkinkar.openink.canvas.InfiniteCanvasView
@@ -131,7 +133,7 @@ private object ToolMemory {
     var widths = WidthKind.entries.associateWith { WidthPresets(it.defaults) }
     var eraserMode = EraserMode.PARTIAL
     var eraserSize = EraserSize.MEDIUM
-    var stylusOnly = false
+    var stylusOnly = CanvasInputPolicy.DEFAULT_STYLUS_ONLY
     var selectMode = SelectMode.FREEHAND
     var shapeKind = ShapeKind.LINE
     var lineStyle = LineStyle.SOLID
@@ -162,7 +164,9 @@ private object ToolMemory {
         }
         eraserMode = pick("eraserMode", EraserMode.entries.toTypedArray(), eraserMode)
         eraserSize = pick("eraserSize", EraserSize.entries.toTypedArray(), eraserSize)
-        stylusOnly = o.optBoolean("stylusOnly", stylusOnly)
+        // Legacy defaults were serialized as false even without a deliberate opt-out.
+        // Switch existing installations to safe input once; subsequent explicit opt-outs persist.
+        stylusOnly = CanvasInputPolicy.stylusOnly(o.optBoolean("fingerDrawingOptIn", false))
         selectMode = pick("selectMode", SelectMode.entries.toTypedArray(), selectMode)
         shapeKind = pick("shapeKind", ShapeKind.entries.toTypedArray(), shapeKind)
         lineStyle = pick("lineStyle", LineStyle.entries.toTypedArray(), lineStyle)
@@ -239,7 +243,7 @@ private object ToolMemory {
             }
         })
         .put("eraserMode", eraserMode.name).put("eraserSize", eraserSize.name)
-        .put("stylusOnly", stylusOnly).put("selectMode", selectMode.name)
+        .put("stylusOnly", stylusOnly).put("fingerDrawingOptIn", !stylusOnly).put("selectMode", selectMode.name)
         .put("shapeKind", shapeKind.name).put("lineStyle", lineStyle.name).put("optionsOpen", optionsOpen)
         .put("laser", JSONObject()
             .put("mode", laser.mode.name).put("size", laser.size).put("color", laser.colorArgb)
@@ -313,6 +317,8 @@ fun EditorScreen(
     remember { ToolMemory.load(app.settings.toolChoices) }
     // Every notebook (and canvas) opens with the pen; colours and sizes stay as they were.
     var tool by remember { mutableStateOf(Tool.PEN) }
+    // Presentation only; never update the selected tool or ToolMemory during a hardware erase.
+    var hardwareEraserActive by remember(notebookId) { mutableStateOf(false) }
     var color by remember { mutableStateOf(ToolMemory.color) }
     var widths by remember { mutableStateOf(ToolMemory.widths) }
     var eraserMode by remember { mutableStateOf(ToolMemory.eraserMode) }
@@ -375,7 +381,7 @@ fun EditorScreen(
     /** Pages picked in the page manager for "Export" (null = no dialog). */
     var exportPageIds by remember { mutableStateOf<Set<String>?>(null) }
     var showTemplateEditor by remember { mutableStateOf(false) }
-    var showPageManager by remember { mutableStateOf(false) }
+    var showPageManager by remember(notebookId) { mutableStateOf(false) }
     // Cropping a picture: the canvas shows the crop frame, the editor its buttons.
     var cropping by remember { mutableStateOf(false) }
     var zoomLocked by remember(notebookId) { mutableStateOf(false) }
@@ -387,6 +393,9 @@ fun EditorScreen(
     var canRedo by remember { mutableStateOf(false) }
     // Bumped on every pan/zoom/layout change, so the status chip re-reads page number and zoom.
     var viewportTick by remember { mutableIntStateOf(0) }
+    // Thumbnail content changes only after editing a region; avoid redrawing while panning.
+    val thumbnailRevisions = remember(notebookId) { mutableStateMapOf<String, Int>() }
+    var structureTick by remember(notebookId) { mutableIntStateOf(0) }
 
     val surface: InkSurfaceView = remember(notebookId) {
         val view = when (kind) {
@@ -394,10 +403,15 @@ fun EditorScreen(
             NotebookKind.CANVAS -> InfiniteCanvasView(context)
         }
         view.apply {
+            this.stylusOnly = ToolMemory.stylusOnly
+            onHardwareEraserChanged = { hardwareEraserActive = it }
             // Undo/redo can change the paper (template), so the pen palette re-checks it too.
             onHistoryChanged = { u, r -> canUndo = u; canRedo = r; viewportTick++ }
-            onRegionModified = session::regionModified
-            onStructureChanged = session::structureChanged
+            onRegionModified = { id ->
+                session.regionModified(id)
+                if (kind == NotebookKind.PAGES) thumbnailRevisions[id] = (thumbnailRevisions[id] ?: 0) + 1
+            }
+            onStructureChanged = { session.structureChanged(); structureTick++ }
             onViewportChanged = { viewportTick++ }
             onSelectionChanged = { selectionTick++ }
             onUserScroll = { scrollTick++ }
@@ -885,13 +899,23 @@ fun EditorScreen(
     }
 
     // Where the floating bars are, so pages are laid out next to them, not under them.
-    val position = settings.toolbarPosition
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp
+    val panelWidthDp = if (showPageManager && surface is PagedCanvasView) pagesSidebarWidthDp(screenWidthDp) else 0
+    val editorWidthDp = screenWidthDp - panelWidthDp
+    // On narrow phones, a separate bottom dock keeps all tools reachable while the Pages button
+    // and view controls remain at the top. This does not change the user's saved toolbar choice.
+    val position = if (settings.toolbarPosition == ToolbarPosition.TOP &&
+        editorWidthDp < 480 && (surface is PagedCanvasView)) ToolbarPosition.BOTTOM else settings.toolbarPosition
+    // The active timer and view-only controls can be wider than their normal compact buttons.
+    // When the dock narrows the editor, allow the two clusters separate rows rather than overlap.
+    val stackPageClusters = panelWidthDp > 0 && editorWidthDp < 480
+    val topClusterSpan = if (stackPageClusters) BarSpan + BarSpan + 6.dp else BarSpan
     val chrome = when {
-        viewOnly -> ChromeDp(top = BarSpan)
-        position == ToolbarPosition.TOP -> ChromeDp(top = BarSpan)
-        position == ToolbarPosition.BOTTOM -> ChromeDp(top = BarSpan, bottom = BarSpan)
-        position == ToolbarPosition.LEFT -> ChromeDp(left = BarSpan, top = BarSpan)
-        else -> ChromeDp(top = BarSpan, right = BarSpan)
+        viewOnly -> ChromeDp(top = topClusterSpan)
+        position == ToolbarPosition.TOP -> ChromeDp(top = topClusterSpan)
+        position == ToolbarPosition.BOTTOM -> ChromeDp(top = topClusterSpan, bottom = BarSpan)
+        position == ToolbarPosition.LEFT -> ChromeDp(left = BarSpan, top = topClusterSpan)
+        else -> ChromeDp(top = topClusterSpan, right = BarSpan)
     }
     LaunchedEffect(surface, chrome) {
         with(density) { surface.setChromeInsets(chrome.left.toPx(), chrome.top.toPx(), chrome.right.toPx(), chrome.bottom.toPx()) }
@@ -1027,6 +1051,7 @@ fun EditorScreen(
 
     val toolbarState = ToolbarState(
         tool = tool, onTool = { tool = it },
+        hardwareEraserActive = hardwareEraserActive && !viewOnly,
         color = color, onColor = { color = it }, palette = palette, paletteId = paletteId,
         widths = widths, onWidths = { kind, p -> widths = widths + (kind to p) },
         lineStyle = lineStyle, onLineStyle = { lineStyle = it },
@@ -1094,7 +1119,7 @@ fun EditorScreen(
     }
     // Narrow screens (portrait): the clusters fold into a panel button each, so they and the
     // toolbar fit in one row.
-    val compactClusters = LocalConfiguration.current.screenWidthDp < 1100
+    val compactClusters = editorWidthDp < 1100
     val rightCluster: @Composable () -> Unit = {
       FocusScope { focus ->
        Box {
@@ -1130,7 +1155,7 @@ fun EditorScreen(
             onBack = onClose,
             viewOnly = viewOnly,
             stylusOnly = stylusOnly, onStylusOnly = { stylusOnly = it },
-            onPages = if (surface is PagedCanvasView) ({ showPageManager = true }) else null,
+            onPages = if (surface is PagedCanvasView && loaded) ({ commitTyping(); showPageManager = !showPageManager }) else null,
             onSettings = onOpenSettings,
             onSearch = {
                 commitTyping()
@@ -1144,11 +1169,26 @@ fun EditorScreen(
             notebookId = notebookId,
             onOpenNotebook = { if (it != notebookId) { commitTyping(); onOpenNotebook(it) } },
             compact = compactClusters,
-            pagesLabel = (surface as? PagedCanvasView)?.let { p -> viewportTick.let { "${p.currentPageIndex() + 1} / ${p.pageCount()} pages" } },
+            pagesOpen = showPageManager,
         )
     }
 
-    Box(Modifier.fillMaxSize()) {
+    // The dock is a real sibling of the editor, not a scrim or panel overlay: resizing the
+    // AndroidView keeps ink and all editor overlays in the same local coordinate space.
+    Row(Modifier.fillMaxSize()) {
+      if (showPageManager && surface is PagedCanvasView && loaded) {
+        PageManagerPanel(
+            canvas = surface,
+            onClose = { showPageManager = false },
+            modifier = Modifier.width(panelWidthDp.dp).fillMaxHeight(),
+            viewportRevision = viewportTick,
+            structureRevision = structureTick,
+            editable = !viewOnly,
+            thumbnailRevision = { id -> thumbnailRevisions[id] ?: 0 },
+            onExportPages = { ids -> commitTyping(); exportPageIds = ids },
+        )
+      }
+      Box(Modifier.weight(1f).fillMaxHeight()) {
         AndroidView(factory = { surface }, modifier = Modifier.fillMaxSize())
 
         if (!loaded) {
@@ -1158,7 +1198,11 @@ fun EditorScreen(
         val edge = Modifier.padding(6.dp)
         if (viewOnly || position != ToolbarPosition.TOP) {
             Box(Modifier.align(Alignment.TopStart).then(edge)) { sideCluster() }
-            Box(Modifier.align(Alignment.TopEnd).then(edge)) { rightCluster() }
+            Box(
+                Modifier.align(Alignment.TopEnd)
+                    .padding(top = if (stackPageClusters) BarSpan + 6.dp else 0.dp)
+                    .then(edge),
+            ) { rightCluster() }
         }
         if (!viewOnly) {
             when (position) {
@@ -1182,7 +1226,7 @@ fun EditorScreen(
                     Toolbar(toolbarState, visibleTools, false, Sym.ExpandLess, Sym.ExpandMore)
                 }
                 ToolbarPosition.LEFT -> Box(
-                    Modifier.fillMaxSize().padding(start = 6.dp, top = BarSpan + 6.dp, bottom = 6.dp),
+                    Modifier.fillMaxSize().padding(start = 6.dp, top = topClusterSpan + 6.dp, bottom = 6.dp),
                     contentAlignment = Alignment.CenterStart,
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1191,7 +1235,7 @@ fun EditorScreen(
                     }
                 }
                 ToolbarPosition.RIGHT -> Box(
-                    Modifier.fillMaxSize().padding(end = 6.dp, top = BarSpan + 6.dp, bottom = 6.dp),
+                    Modifier.fillMaxSize().padding(end = 6.dp, top = topClusterSpan + 6.dp, bottom = 6.dp),
                     contentAlignment = Alignment.CenterEnd,
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1263,7 +1307,7 @@ fun EditorScreen(
                 modifier = Modifier
                     .align(if (position == ToolbarPosition.RIGHT && !viewOnly) Alignment.TopStart else Alignment.TopEnd)
                     .padding(
-                        top = BarSpan + if (position == ToolbarPosition.TOP && optionsOpen && !viewOnly) BarSpan else 6.dp,
+                        top = topClusterSpan + if (position == ToolbarPosition.TOP && optionsOpen && !viewOnly) BarSpan else 6.dp,
                         bottom = if (position == ToolbarPosition.BOTTOM && !viewOnly) BarSpan + 6.dp else 6.dp,
                         start = 6.dp, end = 6.dp,
                     ),
@@ -1286,7 +1330,7 @@ fun EditorScreen(
                 modifier = Modifier
                     .align(if (position == ToolbarPosition.RIGHT && !viewOnly) Alignment.TopStart else Alignment.TopEnd)
                     .padding(
-                        top = BarSpan + if (position == ToolbarPosition.TOP && optionsOpen && !viewOnly) BarSpan else 6.dp,
+                        top = topClusterSpan + if (position == ToolbarPosition.TOP && optionsOpen && !viewOnly) BarSpan else 6.dp,
                         bottom = if (position == ToolbarPosition.BOTTOM && !viewOnly) BarSpan + 6.dp else 6.dp,
                         start = 6.dp, end = 6.dp,
                     ),
@@ -1308,7 +1352,7 @@ fun EditorScreen(
                     modifier = Modifier
                         .align(if (position == ToolbarPosition.RIGHT && !viewOnly) Alignment.TopStart else Alignment.TopEnd)
                         .padding(
-                            top = BarSpan + if (position == ToolbarPosition.TOP && optionsOpen && !viewOnly) BarSpan else 6.dp,
+                            top = topClusterSpan + if (position == ToolbarPosition.TOP && optionsOpen && !viewOnly) BarSpan else 6.dp,
                             bottom = if (position == ToolbarPosition.BOTTOM && !viewOnly) BarSpan + 6.dp else 6.dp,
                             start = 6.dp, end = 6.dp,
                         ),
@@ -1327,7 +1371,7 @@ fun EditorScreen(
                 onClose = ::close,
                 // Under the top-right cluster (below the settings bar when that is open); left of a toolbar on the right edge.
                 modifier = Modifier.align(Alignment.TopEnd)
-                    .padding(top = if (position == ToolbarPosition.TOP && optionsOpen && !viewOnly) 124.dp else 72.dp, end = if (position == ToolbarPosition.RIGHT && !viewOnly) 110.dp else 12.dp),
+                    .padding(top = topClusterSpan + if (position == ToolbarPosition.TOP && optionsOpen && !viewOnly) 72.dp else 20.dp, end = if (position == ToolbarPosition.RIGHT && !viewOnly) 110.dp else 12.dp),
             ) }
         }
         // Actions for text selected with a long press.
@@ -1366,8 +1410,8 @@ fun EditorScreen(
                 else -> Alignment.BottomStart
             }
             // At the top-right it sits below the right-hand cluster.
-            val chipPadding = if (corner == Alignment.TopEnd) Modifier.padding(top = BarSpan + 6.dp, end = 12.dp) else Modifier.padding(12.dp)
-            AnimatedVisibility(
+            val chipPadding = if (corner == Alignment.TopEnd) Modifier.padding(top = topClusterSpan + 6.dp, end = 12.dp) else Modifier.padding(12.dp)
+            androidx.compose.animation.AnimatedVisibility(
                 visible = chipVisible || chipMenuOpen,
                 enter = fadeIn(),
                 exit = fadeOut(),
@@ -1516,15 +1560,10 @@ fun EditorScreen(
             }
         }
 
-        if (showPageManager) {
-            (surface as? PagedCanvasView)?.let {
-                PageManagerPanel(it, onClose = { showPageManager = false }, onExportPages = { ids -> exportPageIds = ids })
-            }
-            exportPageIds?.let { ids ->
-                // Save first; the export reads from disk on the same thread, after this save.
-                LaunchedEffect(ids) { session.flush() }
-                ExportDialog(notebookId, title, kind, onDismiss = { exportPageIds = null }, pageIds = ids)
-            }
+        exportPageIds?.let { ids ->
+            // Save first; the export reads from disk on the same thread, after this save.
+            LaunchedEffect(ids) { session.flush() }
+            ExportDialog(notebookId, title, kind, onDismiss = { exportPageIds = null }, pageIds = ids)
         }
 
         if (showTemplateEditor) {
@@ -1544,6 +1583,7 @@ fun EditorScreen(
                 )
             }
         }
+      }
     }
 }
 

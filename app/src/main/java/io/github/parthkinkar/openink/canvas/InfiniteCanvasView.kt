@@ -292,6 +292,7 @@ class InfiniteCanvasView(context: Context) : InkSurfaceView(context) {
     private var minimapAlpha = 0f
     private var minimapHideAt = 0L
     private var minimapDragging = false
+    private var minimapPointer = MotionEvent.INVALID_POINTER_ID
     private var fade: ValueAnimator? = null
     private var minimapGeneration = 0
     private val minimapRenderer by lazy { Brushes.createOffscreenRenderer() }
@@ -415,17 +416,33 @@ class InfiniteCanvasView(context: Context) : InkSurfaceView(context) {
     override fun handleOverlayTouch(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             minimapDragging = minimapAlpha > 0.5f && minimap != null && minimapRect.contains(event.x, event.y)
+            minimapPointer = if (minimapDragging) event.getPointerId(0) else MotionEvent.INVALID_POINTER_ID
         }
         if (!minimapDragging) return false
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
-                val docX = minimapArea.left + (event.x - minimapRect.left) / minimapRect.width() * minimapArea.width()
-                val docY = minimapArea.top + (event.y - minimapRect.top) / minimapRect.height() * minimapArea.height()
+                val index = event.findPointerIndex(minimapPointer)
+                if (index < 0) return true
+                val docX = minimapArea.left + (event.getX(index) - minimapRect.left) / minimapRect.width() * minimapArea.width()
+                val docY = minimapArea.top + (event.getY(index) - minimapRect.top) / minimapRect.height() * minimapArea.height()
                 centerOn(docX, docY)
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                minimapDragging = false
-                onUserMovedViewport()
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                val type = event.getToolType(event.actionIndex)
+                if (type == MotionEvent.TOOL_TYPE_STYLUS || type == MotionEvent.TOOL_TYPE_ERASER) {
+                    // The pen takes precedence over a hand that is holding the minimap.
+                    minimapDragging = false
+                    minimapPointer = MotionEvent.INVALID_POINTER_ID
+                    onUserMovedViewport()
+                    return false
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
+                if (event.actionMasked == MotionEvent.ACTION_CANCEL || event.getPointerId(event.actionIndex) == minimapPointer) {
+                    minimapDragging = false
+                    minimapPointer = MotionEvent.INVALID_POINTER_ID
+                    onUserMovedViewport()
+                }
             }
         }
         return true
