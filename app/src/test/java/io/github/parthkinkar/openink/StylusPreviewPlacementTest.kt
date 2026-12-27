@@ -46,9 +46,13 @@ class StylusPreviewPlacementTest {
     }
 
     @Test fun libraryBloomStaysOnHoveredTileAndClampsAtEdges() {
-        val center = previewPlacement(1280f, 800f, 400f, 300f, overTarget = true)
+        val center = previewPlacement(1280f, 800f, 400f, 400f, overTarget = true)
         assertEquals(400f, center.x + center.width / 2, 0.001f)
-        assertEquals(300f, center.y + center.height / 2, 0.001f)
+        assertEquals(400f, center.y + center.height / 2, 0.001f)
+        // Bloom stays centered when it fits; near a boundary, keep the full preview visible.
+        val upper = previewPlacement(1280f, 800f, 400f, 300f, overTarget = true)
+        assertEquals(12f, upper.y, 0.001f)
+        assertEquals(400f, upper.x + upper.width / 2, 0.001f)
         val edge = previewPlacement(1280f, 800f, 1270f, 790f, overTarget = true)
         assertTrue(edge.x + edge.width <= 1280f)
         assertTrue(edge.y + edge.height <= 800f)
