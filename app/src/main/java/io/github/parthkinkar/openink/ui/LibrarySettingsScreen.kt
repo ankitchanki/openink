@@ -819,7 +819,7 @@ private fun NotebooksCategoryContent(
                 Box(Modifier.flashScrollTarget(highlightedId == "notebooks_hover_tool")) {
                     SettingsSwitchRow(
                         title = "Select tools with pen hover",
-                        hint = "Hold the S Pen over a drawing tool for half a second to select it and show its settings. No action buttons are activated.",
+                        hint = "Hold the S Pen over a drawing tool for half a second to select it, or over Pages or Search to open the panel. Other actions, including AI summary, remain tap-only.",
                         checked = settings.hoverToolSelection,
                         onChange = repo::setHoverToolSelection,
                         highlighted = highlightedId == "notebooks_hover_tool",
@@ -970,6 +970,7 @@ private fun NotebooksCategoryContent(
 
 private fun notebookToolSym(id: ToolId): String = when (id) {
     ToolId.PEN -> Sym.InkPen
+    ToolId.TAPE -> Sym.VisibilityOff
     ToolId.HIGHLIGHTER -> Sym.BorderColor
     ToolId.ERASER -> Sym.InkEraser
     ToolId.LASSO -> Sym.LassoSelect

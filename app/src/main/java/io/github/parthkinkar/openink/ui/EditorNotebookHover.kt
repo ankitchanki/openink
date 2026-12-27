@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -20,7 +21,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -32,7 +32,6 @@ import androidx.compose.ui.zIndex
 import io.github.parthkinkar.openink.OpeninkApp
 import io.github.parthkinkar.openink.model.NotebookKind
 import io.github.parthkinkar.openink.model.NotebookMeta
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -133,15 +132,16 @@ internal fun EditorNotebookHoverOverlay(state: EditorNotebookHoverState) {
     val request = state.current ?: return
     val app = LocalContext.current.applicationContext as OpeninkApp
     key(request) {
-        val image by produceState<ImageBitmap?>(null, request) {
+        val result by produceState<EditorNotebookHoverLoad>(EditorNotebookHoverLoad.Waiting, request) {
             delay(PREVIEW_DELAY_MS)
-            value = try {
-                renderNotebookHoverPreview(app, request.notebook, large = true)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) { null }
+            value = EditorNotebookHoverLoad.Loading
+            val raster = renderEditorNotebookPreview(app, request.notebook)
+            value = if (raster == null) EditorNotebookHoverLoad.Unavailable else EditorNotebookHoverLoad.Ready(raster)
         }
-        image?.let { bitmap ->
+        val loaded = result
+        if (loaded is EditorNotebookHoverLoad.Ready) {
+            val raster = loaded.raster
+            val bitmap = raster.image
             val c = Oi.colors
             Column(
                 Modifier.fillMaxSize().zIndex(10f).background(c.desk).padding(6.dp),
@@ -163,12 +163,30 @@ internal fun EditorNotebookHoverOverlay(state: EditorNotebookHoverState) {
                     )
                 }
                 Text(
-                    if (request.notebook.kind == NotebookKind.CANVAS) "Hover preview · canvas overview"
-                    else "Hover preview · read only",
+                    "Hover preview · ${raster.detail} · read only",
                     style = OiType.Meta, color = c.textMuted,
                     modifier = Modifier.padding(top = 4.dp),
                 )
             }
+        } else if (loaded != EditorNotebookHoverLoad.Waiting) {
+            // Loading or a failed/blank raster must never hide the existing working document.
+            val c = Oi.colors
+            Box(Modifier.fillMaxSize().zIndex(10f), contentAlignment = Alignment.BottomCenter) {
+                Text(
+                    if (loaded == EditorNotebookHoverLoad.Loading) "Loading notebook preview…"
+                    else "Preview unavailable · tap the notebook to open",
+                    color = c.text, style = OiType.Label,
+                    modifier = Modifier.padding(12.dp).background(c.card, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                )
+            }
         }
     }
+}
+
+private sealed interface EditorNotebookHoverLoad {
+    data object Waiting : EditorNotebookHoverLoad
+    data object Loading : EditorNotebookHoverLoad
+    data object Unavailable : EditorNotebookHoverLoad
+    data class Ready(val raster: EditorNotebookRaster) : EditorNotebookHoverLoad
 }

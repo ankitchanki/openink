@@ -23,7 +23,7 @@ internal const val TOOL_HOVER_DWELL_MS = 500L
  * a picker, toggles the ruler, pastes, exports, or otherwise performs an action is never invoked.
  */
 internal fun ToolId.hoverSelectionTool(): Tool? = when (this) {
-    ToolId.PEN, ToolId.HIGHLIGHTER, ToolId.ERASER, ToolId.LASSO, ToolId.SHAPE,
+    ToolId.PEN, ToolId.TAPE, ToolId.HIGHLIGHTER, ToolId.ERASER, ToolId.LASSO, ToolId.SHAPE,
     ToolId.TEXT, ToolId.LASER, ToolId.STICKY, ToolId.TABLE, ToolId.SPACE -> canvasTool()
     ToolId.IMAGE, ToolId.RULER, ToolId.CLIPBOARD -> null
 }
@@ -65,29 +65,35 @@ internal class HoverToolDwell {
  */
 internal fun Modifier.selectToolOnStylusHover(id: ToolId, onSelect: ((Tool) -> Unit)?): Modifier {
     val tool = id.hoverSelectionTool() ?: return this
-    return if (onSelect == null) this else this then HoverToolElement(tool, onSelect)
+    return if (onSelect == null) this else this then HoverActionElement(tool) { onSelect(tool) }
 }
 
-private data class HoverToolElement(val tool: Tool, val select: (Tool) -> Unit) :
-    ModifierNodeElement<HoverToolNode>() {
-    override fun create() = HoverToolNode(tool, select)
-    override fun update(node: HoverToolNode) = node.update(tool, select)
-    override fun InspectorInfo.inspectableProperties() { name = "selectToolOnStylusHover" }
+/** The only action-button exceptions: non-destructive open-only navigation panels (never AI). */
+internal enum class NavigationHoverTarget { PAGES, SEARCH }
+
+internal fun Modifier.openNavigationOnStylusHover(target: NavigationHoverTarget, onOpen: (() -> Unit)?): Modifier =
+    if (onOpen == null) this else this then HoverActionElement(target, onOpen)
+
+private data class HoverActionElement(val target: Any, val action: () -> Unit) :
+    ModifierNodeElement<HoverActionNode>() {
+    override fun create() = HoverActionNode(target, action)
+    override fun update(node: HoverActionNode) = node.update(target, action)
+    override fun InspectorInfo.inspectableProperties() { name = "stylusHoverDwell" }
 }
 
-private class HoverToolNode(
-    private var tool: Tool,
-    private var select: (Tool) -> Unit,
+private class HoverActionNode(
+    private var target: Any,
+    private var action: () -> Unit,
 ) : Modifier.Node(), PointerInputModifierNode {
     private val dwell = HoverToolDwell()
     private var waiting: Job? = null
 
-    fun update(tool: Tool, select: (Tool) -> Unit) {
-        // A reordered toolbar can reuse this modifier for a different tool. Don't let the
-        // old hover timer select its replacement. Ordinary state changes only update callback.
-        if (tool != this.tool) stop()
-        this.tool = tool
-        this.select = select
+    fun update(target: Any, action: () -> Unit) {
+        // A reordered toolbar can reuse this modifier for a different control. Cancel the old
+        // hover timer; ordinary recompositions just update the callback without rearming it.
+        if (target != this.target) stop()
+        this.target = target
+        this.action = action
     }
 
     override fun onPointerEvent(event: PointerEvent, pass: PointerEventPass, bounds: IntSize) {
@@ -104,7 +110,7 @@ private class HoverToolNode(
                 waiting?.cancel()
                 waiting = coroutineScope.launch {
                     delay(TOOL_HOVER_DWELL_MS)
-                    if (isAttached && dwell.claim()) select(tool)
+                    if (isAttached && dwell.claim()) action()
                 }
             }
             HoverDwellAction.CANCEL -> stop()

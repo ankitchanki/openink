@@ -9,6 +9,7 @@ import io.github.parthkinkar.openink.canvas.AssetCache
 import io.github.parthkinkar.openink.canvas.Brushes
 import io.github.parthkinkar.openink.canvas.ElementPainter
 import io.github.parthkinkar.openink.model.Element
+import io.github.parthkinkar.openink.model.RecallTapeElement
 import io.github.parthkinkar.openink.model.ImageElement
 import io.github.parthkinkar.openink.model.ShapeElement
 import io.github.parthkinkar.openink.model.StickyElement
@@ -119,9 +120,10 @@ class ClipboardHistory(private val root: File) {
         val m = Matrix().apply { setTranslate(pad, pad); postScale(s, s) }
         canvas.setMatrix(m)
         val pictures = AssetCache(assets).blocking
-        for (e in elements) ElementPainter.draw(canvas, e, pictures)
+        for (e in elements) if (e !is RecallTapeElement) ElementPainter.draw(canvas, e, pictures)
         val renderer = Brushes.createOffscreenRenderer()
         io.github.parthkinkar.openink.canvas.InkOrder.draw(canvas, strokes, dark = false) { renderer.draw(canvas, it, m) }
+        for (tape in elements.filterIsInstance<RecallTapeElement>()) ElementPainter.draw(canvas, tape, pictures)
         return bitmap
     }
 
@@ -139,6 +141,7 @@ class ClipboardHistory(private val root: File) {
             return when (elements.single()) {
                 is ImageElement -> "Picture"
                 is StickyElement -> "Sticky note"
+                is RecallTapeElement -> "Recall tape"
                 is io.github.parthkinkar.openink.model.TableElement -> "Table"
                 is TextElement -> "Text box"
                 is ShapeElement -> "Shape"

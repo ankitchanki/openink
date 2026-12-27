@@ -301,11 +301,7 @@ class PagedCanvasView(context: Context) : InkSurfaceView(context) {
     fun currentPageIndex(): Int {
         if (pages.isEmpty()) return 0
         val docY = toDocY((height + padTop - padBottom) / 2f)
-        return pages.indices.minByOrNull { i ->
-            val top = tops[i]
-            val bottom = top + pages[i].page.style.height
-            if (docY in top..bottom) 0f else minOf(abs(docY - top), abs(docY - bottom))
-        } ?: 0
+        return nearestPageIndex(tops, docY) { pages[it].page.style.height }
     }
 
     override fun viewAnchorKey(docX: Float, docY: Float): String? = pages.indices.minByOrNull { i ->
@@ -1038,6 +1034,7 @@ class PagedCanvasView(context: Context) : InkSurfaceView(context) {
                 val shown = if (!night && dim == null) strokes else strokes.map { s -> (if (night) NightMode.ink(s) else s).let { dim?.invoke(it) ?: it } }
                 drawFinished(canvas, listOf(RegionInk(state.page.id, strokes, shown)), line, night, paperDark(state.page) != night, pageToScreen)
             }
+            drawRecallTapes(canvas, state.elements, night)
             canvas.restoreToCount(save)
         }
         // Once the view stops moving, render the visible parts of PDF pages sharply.

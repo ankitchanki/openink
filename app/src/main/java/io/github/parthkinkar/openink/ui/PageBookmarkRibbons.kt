@@ -11,7 +11,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -29,7 +28,7 @@ import kotlin.math.roundToInt
 @Composable
 internal fun PageBookmarkRibbons(canvas: PagedCanvasView, viewportTick: Int, marksTick: Int) {
     val target = 40.dp
-    val inset = 3.dp
+    val inset = 0.dp
     val density = LocalDensity.current
     val sizePx = with(density) { target.roundToPx().toFloat() }
     val insetPx = with(density) { inset.toPx() }
@@ -43,11 +42,10 @@ internal fun PageBookmarkRibbons(canvas: PagedCanvasView, viewportTick: Int, mar
                 IntOffset(ribbon.position.x.roundToInt(), ribbon.position.y.roundToInt())
             }
                 .size(target)
-                .clip(CircleShape)
                 .hoverName(label)
                 .clickable(role = Role.Button) { canvas.togglePageBookmark(ribbon.pageId) }
                 .semantics { contentDescription = label },
-            contentAlignment = Alignment.Center,
+            contentAlignment = Alignment.TopEnd,
         ) {
             Box(
                 Modifier.size(26.dp).background(

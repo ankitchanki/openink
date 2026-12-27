@@ -46,6 +46,8 @@ import io.github.parthkinkar.openink.canvas.CellRange
 import io.github.parthkinkar.openink.canvas.RulerState
 import io.github.parthkinkar.openink.canvas.TriangleAngles
 import io.github.parthkinkar.openink.model.StickyElement
+import io.github.parthkinkar.openink.model.RecallTapeStyle
+import io.github.parthkinkar.openink.model.TapeEdge
 import io.github.parthkinkar.openink.canvas.TextMeasure
 import io.github.parthkinkar.openink.model.ShapeKind
 import io.github.parthkinkar.openink.model.TextElement
@@ -148,6 +150,7 @@ private object ToolMemory {
     var selectMode = SelectMode.FREEHAND
     var shapeKind = ShapeKind.LINE
     var lineStyle = LineStyle.SOLID
+    var tape = RecallTapeStyle()
     var penType = PenType.BALLPOINT
     var nibAngle = NibAngle.DEFAULT
     /** How much each pen follows pressure; the ballpoint's is what it goes back to when Pressure is switched on. */
@@ -193,6 +196,7 @@ private object ToolMemory {
         selectMode = pick("selectMode", SelectMode.entries.toTypedArray(), selectMode)
         shapeKind = pick("shapeKind", ShapeKind.entries.toTypedArray(), shapeKind)
         lineStyle = pick("lineStyle", LineStyle.entries.toTypedArray(), lineStyle)
+        tape = RecallTapeStyle(o.optInt("tapeColor", tape.argb) or 0xFF000000.toInt(), pick("tapeEdge", TapeEdge.entries.toTypedArray(), tape.edge))
         penType = pick("penType", PenType.entries.toTypedArray(), penType)
         nibAngle = NibAngle.normal(o.optInt("nibAngle", nibAngle))
         o.optJSONObject("penPressures")?.let { p ->
@@ -275,6 +279,7 @@ private object ToolMemory {
         .put("eraserMode", eraserMode.name).put("eraserSize", eraserSize.name)
         .put("stylusOnly", stylusOnly).put("penSeen", penSeen).put("selectMode", selectMode.name)
         .put("shapeKind", shapeKind.name).put("lineStyle", lineStyle.name).put("optionsOpen", optionsOpen)
+        .put("tapeColor", tape.opaqueArgb).put("tapeEdge", tape.edge.name)
         .put("penType", penType.name).put("nibAngle", nibAngle)
         .put("penPressures", JSONObject().apply { penPressures.forEach { (pen, level) -> put(pen.name, level) } })
         .put("favouritePens", FavouritePen.toJson(favouritePens))
@@ -318,6 +323,7 @@ class EditorTools(saved: String) {
     var selectMode by mutableStateOf(ToolMemory.selectMode)
     var shapeKind by mutableStateOf(ToolMemory.shapeKind)
     var lineStyle by mutableStateOf(ToolMemory.lineStyle)
+    var tape by mutableStateOf(ToolMemory.tape)
     var penType by mutableStateOf(ToolMemory.penType)
     var nibAngle by mutableStateOf(ToolMemory.nibAngle)
     var penPressures by mutableStateOf(ToolMemory.penPressures)
@@ -335,6 +341,7 @@ class EditorTools(saved: String) {
 
 private fun Tool.toolId() = when (this) {
     Tool.PEN -> ToolId.PEN
+    Tool.TAPE -> ToolId.TAPE
     Tool.HIGHLIGHTER -> ToolId.HIGHLIGHTER
     Tool.ERASER -> ToolId.ERASER
     Tool.LASSO -> ToolId.LASSO
@@ -404,6 +411,7 @@ fun EditorScreen(
     var selectMode by tools::selectMode
     var shapeKind by tools::shapeKind
     var lineStyle by tools::lineStyle
+    var tape by tools::tape
     /** Each pen as it's set now. "Pressure" in Settings switches the ballpoint's off and back on. */
     fun penSpec(type: PenType) = PenSpec(
         type, lineStyle, if (type == PenType.BALLPOINT && !settings.penPressure) 0 else penPressures.getValue(type), nibAngle,
@@ -618,18 +626,27 @@ fun EditorScreen(
 
     // ---- Sticky notes, typed right on the page ---------------------------------------------------
 
-    /** Ends typing in a sticky note: saves it (an empty note stays: it's a coloured square to write on). One undo step. */
-    fun commitSticky() {
-        val ed = stickyEditing ?: return
-        stickyEditing = null
-        surface.editingElementId = null
-        keyboard?.hide()
+    /** The text/size the editor would save, keeping the note's rotated top edge in place. */
+    fun stickyDocument(ed: StickyEditing): StickyElement {
         val typed = ed.element.copy(text = stickyValue.text.trimEnd())
-        // Keep the top edge where it is; the note grows (or shrinks back) with its text.
         val h = StickyMeasure.height(typed)
         val shift = (h - typed.height) / 2
         val a = Math.toRadians(typed.rotation.toDouble())
-        val doc = typed.copy(height = h, cx = typed.cx - shift * kotlin.math.sin(a).toFloat(), cy = typed.cy + shift * kotlin.math.cos(a).toFloat())
+        return typed.copy(height = h, cx = typed.cx - shift * kotlin.math.sin(a).toFloat(), cy = typed.cy + shift * kotlin.math.cos(a).toFloat())
+    }
+
+    fun closeStickyEditor() {
+        stickyEditing = null
+        surface.editingElementId = null
+        keyboard?.hide()
+    }
+
+    /** Saves even an empty draft (also as a folded marker). Edit/fold is a single undo operation. */
+    fun finishSticky(fold: Boolean) {
+        val ed = stickyEditing ?: return
+        val open = stickyDocument(ed)
+        val doc = if (fold) open.fold() else open
+        closeStickyEditor()
         val key = ed.regionKey
         if (ed.original != null && key != null) {
             val (ox, oy) = surface.regionOrigin(key) ?: return
@@ -638,6 +655,50 @@ fun EditorScreen(
         } else {
             surface.addObject(doc)
         }
+    }
+
+    fun commitSticky() = finishSticky(false)
+
+    /** A move is just a live edit until commit; preserve text/caret and keep the original page. */
+    var stickyMoveStart by remember(notebookId) { mutableStateOf<StickyElement?>(null) }
+    fun moveStickyEditor(dx: Float, dy: Float) {
+        val ed = stickyEditing ?: return
+        stickyEditing = ed.copy(element = surface.moveStickyDraft(stickyDocument(ed), ed.regionKey, dx, dy))
+    }
+
+    fun cancelStickyMove() {
+        val from = stickyMoveStart
+        val ed = stickyEditing
+        if (from != null && ed != null && from.id == ed.element.id) {
+            stickyEditing = ed.copy(element = ed.element.copy(cx = from.cx, cy = from.cy, height = from.height))
+        }
+        stickyMoveStart = null
+    }
+
+    /** New drafts have no stored object yet: cancel deletes nothing in the notebook. */
+    fun deleteStickyEditor(id: String) {
+        val ed = stickyEditing?.takeIf { it.element.id == id } ?: return
+        closeStickyEditor()
+        val key = ed.regionKey
+        if (ed.original != null && key != null) surface.deleteSticky(key, ed.original)
+    }
+
+    var confirmEditingStickyDelete by remember(notebookId) { mutableStateOf<String?>(null) }
+    fun requestEditingStickyDelete() {
+        val ed = stickyEditing ?: return
+        if (stickyValue.text.isNotBlank() || ed.original?.text?.isNotBlank() == true) {
+            confirmEditingStickyDelete = ed.element.id
+        } else deleteStickyEditor(ed.element.id)
+    }
+    confirmEditingStickyDelete?.let { id ->
+        ConfirmDialog(
+            title = "Delete sticky note?",
+            message = if (stickyEditing?.original != null) "This removes the note from this page. You can undo it."
+                else "Discard the draft and its text?",
+            confirmLabel = "Delete",
+            onConfirm = { confirmEditingStickyDelete = null; deleteStickyEditor(id) },
+            onDismiss = { confirmEditingStickyDelete = null },
+        )
     }
 
     fun startNewSticky(tapLeft: Float, top: Float, width: Float?, height: Float?) {
@@ -649,7 +710,7 @@ fun EditorScreen(
         val left = if (width == null && tapLeft + w > visibleRight) maxOf(visibleRight - w, cx - visibleW / 2) else tapLeft
         val blank = sticky.applyTo(StickyElement(newId(), left + w / 2, top + h / 2, w, h, 0f, "", 0f, 0, 0, baseHeight = h, createdAt = System.currentTimeMillis()))
         stickyValue = TextFieldValue("")
-        stickyEditing = StickyEditing(blank, null, null)
+        stickyEditing = StickyEditing(blank, surface.pageAt(tapLeft, top), null)
     }
 
     fun editExistingSticky(key: String, e: StickyElement) {
@@ -672,6 +733,9 @@ fun EditorScreen(
     }
     SideEffect {
         surface.onStickyDeleteRequested = { key, note -> stickyDelete = key to note }
+        surface.onOutsideStickyEditTouch = {
+            if (stickyEditing != null) { commitSticky(); true } else false
+        }
         surface.onStickyBox = { left, top, w, h, existing, key ->
             val current = stickyEditing
             if (current == null || existing?.id != current.element.id) { // tapping the note being typed in: keep typing
@@ -1030,7 +1094,7 @@ fun EditorScreen(
 
     // Push toolbar choices into the canvas whenever any of them changes. (Keys make this re-run on
     // change; a plain SideEffect would miss changes made inside the toolbar's own composable scope.)
-    LaunchedEffect(surface, active, tool, colors, paneColors, settings.penPressure, widths, eraserMode, eraserSize, settings.eraserGrows, stylusOnly, selectMode, viewOnly, shapeKind, lineStyle, penType, nibAngle, penPressures, favouritePens, textStyle, textColor, optionsOpen, laser, sticky, ruler, tableStyle) {
+    LaunchedEffect(surface, active, tool, colors, paneColors, settings.penPressure, widths, eraserMode, eraserSize, settings.eraserGrows, stylusOnly, selectMode, viewOnly, shapeKind, lineStyle, penType, nibAngle, penPressures, favouritePens, textStyle, textColor, optionsOpen, laser, sticky, ruler, tableStyle, tape) {
         if (active) {
             ToolMemory.colors = colors
             ToolMemory.widths = widths
@@ -1040,6 +1104,7 @@ fun EditorScreen(
             ToolMemory.selectMode = selectMode
             ToolMemory.shapeKind = shapeKind
             ToolMemory.lineStyle = lineStyle
+            ToolMemory.tape = tape
             ToolMemory.penType = penType
             ToolMemory.nibAngle = nibAngle
             ToolMemory.penPressures = penPressures
@@ -1061,6 +1126,7 @@ fun EditorScreen(
         surface.selectMode = selectMode
         surface.viewOnly = viewOnly
         surface.shapeKind = shapeKind
+        surface.recallTapeStyle = tape
         surface.laser = laser
         surface.ruler = if (active) ruler else ruler.copy(on = false)
         rulerAngle = ruler.angle
@@ -1097,6 +1163,8 @@ fun EditorScreen(
 
     // Where the floating bars are, so pages are laid out next to them, not under them.
     val position = settings.toolbarPosition
+    val toolbarDrag = remember(notebookId, position) { ToolbarDragState() }
+    BackHandler(enabled = active && toolbarDrag.tool != null) { toolbarDrag.cancel() }
     val writingFocus = WritingFocusMode.allowed(
         enabled = settings.writingFocus,
         tool = tool,
@@ -1347,6 +1415,7 @@ fun EditorScreen(
         favouriteColor = { Color(it.colorArgb).inPalette(light, dark, palette) },
         penInUse = penInUse,
         lineStyle = lineStyle, onLineStyle = { lineStyle = it },
+        tape = tape, onTape = { tape = it },
         night = nightShown,
         eraserMode = eraserMode, onEraserMode = { eraserMode = it },
         eraserSize = eraserSize, onEraserSize = { eraserSize = it },
@@ -1415,6 +1484,10 @@ fun EditorScreen(
     // toolbar fit in one row.
     val configuration = LocalConfiguration.current
     val compactClusters = configuration.screenWidthDp < 1100
+    val portraitNavigation = compactClusters &&
+        configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT &&
+        configuration.screenWidthDp >= 420
+    val leftShortcutCount = if (portraitNavigation) 1 + (if (surface is PagedCanvasView) 1 else 0) else 0
     val portraitToolSettings = configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT &&
         position == ToolbarPosition.TOP && optionsOpen && !viewOnly && !writingFocus
     val rightCluster: @Composable () -> Unit = {
@@ -1441,6 +1514,7 @@ fun EditorScreen(
             onSaveCurrentTemplate = (surface as? PagedCanvasView)?.let { paged -> { commitTyping(); templatePageId = paged.currentPageId() } },
             compact = compactClusters,
             menuClearance = if (portraitToolSettings) BarSpan else 0.dp,
+            extraLeftControls = leftShortcutCount,
             record = RecordButtonUi(recordingNow, recordings.open) { commitTyping(); recordings.open = !recordings.open },
             tasksOpen = tasksPanel,
             onTasks = { commitTyping(); tasksPanel = !tasksPanel; if (tasksPanel) { relatedPanel = false; marksPanel = false; aiPanel = null } },
@@ -1463,6 +1537,36 @@ fun EditorScreen(
       }
     }
     val notebookHover = remember(notebookId) { EditorNotebookHoverState() }
+
+    fun openPagesPanel() {
+        if (surface !is PagedCanvasView || showPageManager || pagesSidebarVisible) return
+        commitTyping()
+        if (!canShowPagesSidebar) {
+            showPageManager = true
+            showPagesSidebar = false
+        } else {
+            tasksPanel = false
+            relatedPanel = false
+            marksPanel = false
+            aiPanel = null
+            if (searching) { searching = false; surface.setSearchHighlights(emptyList(), 0, scroll = false) }
+            showPagesSidebar = true
+        }
+    }
+
+    fun openSearchPanel() {
+        if (searching || showPageManager) return
+        commitTyping()
+        searching = true
+        searchStart = "" to null
+        searchRun++
+    }
+
+    // Same explicit hover setting as the pen tools. Never auto-open a panel while typing,
+    // cropping, or inside another modal; taps retain the ordinary toggle behaviour.
+    val navigationHover = settings.hoverToolSelection && active && loaded && !showPageManager &&
+        !cropping && !showExport && !showTemplateEditor && templatePageId == null &&
+        textEditing == null && stickyEditing == null && tableTyping == null
     val sideCluster: @Composable () -> Unit = {
       CompositionLocalProvider(LocalEditorNotebookHover provides notebookHover.takeIf { active && settings.hoverPreviews }) {
         SideCluster(
@@ -1470,27 +1574,16 @@ fun EditorScreen(
             viewOnly = viewOnly,
             stylusOnly = stylusOnly, onStylusOnly = { ToolMemory.penSeen = true; stylusOnly = it },
             onPages = if (surface is PagedCanvasView) ({
-                commitTyping()
-                if (!canShowPagesSidebar) {
-                    showPageManager = true
-                    showPagesSidebar = false
-                } else if (pagesSidebarVisible) {
-                    showPagesSidebar = false
-                } else {
-                    tasksPanel = false
-                    relatedPanel = false
-                    marksPanel = false
-                    aiPanel = null
-                    if (searching) { searching = false; surface.setSearchHighlights(emptyList(), 0, scroll = false) }
-                    showPagesSidebar = true
-                }
+                if (pagesSidebarVisible) { commitTyping(); showPagesSidebar = false }
+                else openPagesPanel()
             }) else null,
             onSettings = onOpenSettings,
             onSearch = {
-                commitTyping()
-                searching = !searching
-                if (searching) { searchStart = "" to null; searchRun++ } else surface.setSearchHighlights(emptyList(), 0, scroll = false)
+                if (searching) { commitTyping(); searching = false; surface.setSearchHighlights(emptyList(), 0, scroll = false) }
+                else openSearchPanel()
             },
+            onHoverPages = if (navigationHover && surface is PagedCanvasView) ::openPagesPanel else null,
+            onHoverSearch = if (navigationHover) ::openSearchPanel else null,
             onSummarize = {
                 commitTyping()
                 aiPanel = if (aiPanel == null) AiPanelSource.Notebook else null
@@ -1499,6 +1592,7 @@ fun EditorScreen(
             notebookId = notebookId,
             onOpenNotebook = { if (it != notebookId) { commitTyping(); onOpenNotebook(it) } },
             compact = compactClusters,
+            directCompactNavigation = portraitNavigation,
             pagesLabel = (surface as? PagedCanvasView)?.let { p -> viewportTick.let { "${p.currentPageIndex() + 1} / ${p.pageCount()} pages" } },
         )
       }
@@ -1515,6 +1609,22 @@ fun EditorScreen(
       ) {
         if (!loaded) {
             CircularProgressIndicator(Modifier.align(Alignment.Center))
+        }
+
+        // Fast page navigation: only the compact thumb accepts input, not its track.
+        if (loaded && active && !cropping && surface is PagedCanvasView &&
+            !showPageManager && !tasksPanel && !relatedPanel && !marksPanel && aiPanel == null && !searching
+        ) {
+            val extraBar = if (optionsOpen && !viewOnly && !writingFocus) BarSpan else 0.dp
+            FastPageScrollbar(
+                surface,
+                viewportTick,
+                modifier = Modifier.align(Alignment.TopEnd).padding(
+                    top = chrome.top + (if (area.atTop && position == ToolbarPosition.TOP) extraBar else 0.dp) + 8.dp,
+                    bottom = chrome.bottom + (if (area.atBottom && position == ToolbarPosition.BOTTOM) extraBar else 0.dp) + 8.dp,
+                    end = maxOf(chrome.right, sidebarEnd),
+                ),
+            )
         }
 
         // A page-local ribbon sets the same bookmark as Pages/Highlights & notes.
@@ -1580,7 +1690,7 @@ fun EditorScreen(
                 PagesSidebar(
                     canvas = surface,
                     tick = marksTick,
-                    currentPageId = viewportTick.let { surface.pageIdAt(surface.readingPlace().first) },
+                    currentPageId = rememberSettledSidebarPage(surface) { viewportTick to marksTick },
                     onRight = pagesOnRight,
                     onMoveSide = { app.settings.setPagesSidebarRight(!pagesOnRight) },
                     onClose = { showPagesSidebar = false },
@@ -1889,7 +1999,15 @@ fun EditorScreen(
 
         // The sticky note being typed in, the same way.
         stickyEditing?.let { ed ->
-            StickyEditOverlay(surface, ed, stickyValue, { stickyValue = it }, viewportTick)
+            StickyEditOverlay(
+                surface, ed, stickyValue, { stickyValue = it }, viewportTick,
+                onFold = { finishSticky(true) },
+                onDelete = ::requestEditingStickyDelete,
+                onMoveStart = { stickyMoveStart = stickyEditing?.element },
+                onMove = ::moveStickyEditor,
+                onMoveEnd = { stickyMoveStart = null },
+                onMoveCancel = ::cancelStickyMove,
+            )
             val imeBottom = WindowInsets.ime.getBottom(density)
             LaunchedEffect(imeBottom, ed.element.id) {
                 if (imeBottom <= 0) return@LaunchedEffect
@@ -1946,7 +2064,7 @@ fun EditorScreen(
                     side = sideCluster,
                     toolbar = {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Toolbar(toolbarState, visibleTools, false, Sym.ExpandMore, Sym.ExpandLess, hiddenTools = settings.toolOrder.filter { it in settings.hiddenTools }, onToolHidden = app.settings::setToolHidden)
+                            Toolbar(toolbarState, visibleTools, false, Sym.ExpandMore, Sym.ExpandLess, hiddenTools = settings.toolOrder.filter { it in settings.hiddenTools }, onToolHidden = app.settings::setToolHidden, dragState = toolbarDrag, hoverEnabled = settings.hoverToolSelection, onHoverEnabled = app.settings::setHoverToolSelection, focusEnabled = settings.writingFocus, onFocusEnabled = app.settings::setWritingFocus)
                             if (optionsOpen) { Spacer(Modifier.height(6.dp)); ToolOptionsBar(toolbarState, vertical = false) }
                         }
                     },
@@ -1957,14 +2075,14 @@ fun EditorScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     if (optionsOpen) { ToolOptionsBar(toolbarState, vertical = false); Spacer(Modifier.height(6.dp)) }
-                    Toolbar(toolbarState, visibleTools, false, Sym.ExpandLess, Sym.ExpandMore, hiddenTools = settings.toolOrder.filter { it in settings.hiddenTools }, onToolHidden = app.settings::setToolHidden)
+                    Toolbar(toolbarState, visibleTools, false, Sym.ExpandLess, Sym.ExpandMore, hiddenTools = settings.toolOrder.filter { it in settings.hiddenTools }, onToolHidden = app.settings::setToolHidden, dragState = toolbarDrag, hoverEnabled = settings.hoverToolSelection, onHoverEnabled = app.settings::setHoverToolSelection, focusEnabled = settings.writingFocus, onFocusEnabled = app.settings::setWritingFocus)
                 }
                 ToolbarPosition.LEFT -> Box(
                     Modifier.fillMaxSize().padding(start = 6.dp, top = BarSpan + 6.dp, bottom = 6.dp),
                     contentAlignment = Alignment.CenterStart,
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Toolbar(toolbarState, visibleTools, true, Sym.ChevronRight, Sym.ChevronLeft, hiddenTools = settings.toolOrder.filter { it in settings.hiddenTools }, onToolHidden = app.settings::setToolHidden)
+                        Toolbar(toolbarState, visibleTools, true, Sym.ChevronRight, Sym.ChevronLeft, hiddenTools = settings.toolOrder.filter { it in settings.hiddenTools }, onToolHidden = app.settings::setToolHidden, dragState = toolbarDrag, hoverEnabled = settings.hoverToolSelection, onHoverEnabled = app.settings::setHoverToolSelection, focusEnabled = settings.writingFocus, onFocusEnabled = app.settings::setWritingFocus)
                         if (optionsOpen) { Spacer(Modifier.width(6.dp)); ToolOptionsBar(toolbarState, vertical = true) }
                     }
                 }
@@ -1974,11 +2092,14 @@ fun EditorScreen(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (optionsOpen) { ToolOptionsBar(toolbarState, vertical = true); Spacer(Modifier.width(6.dp)) }
-                        Toolbar(toolbarState, visibleTools, true, Sym.ChevronLeft, Sym.ChevronRight, hiddenTools = settings.toolOrder.filter { it in settings.hiddenTools }, onToolHidden = app.settings::setToolHidden)
+                        Toolbar(toolbarState, visibleTools, true, Sym.ChevronLeft, Sym.ChevronRight, hiddenTools = settings.toolOrder.filter { it in settings.hiddenTools }, onToolHidden = app.settings::setToolHidden, dragState = toolbarDrag, hoverEnabled = settings.hoverToolSelection, onHoverEnabled = app.settings::setHoverToolSelection, focusEnabled = settings.writingFocus, onFocusEnabled = app.settings::setWritingFocus)
                     }
                 }
             }
         }
+      }
+      if (active && !viewOnly && !writingFocus) {
+        ToolbarToolDropOverlay(toolbarDrag, toolbarState, bottomPadding = if (position == ToolbarPosition.BOTTOM) 118.dp else 26.dp)
       }
 
         if (showPageManager) {

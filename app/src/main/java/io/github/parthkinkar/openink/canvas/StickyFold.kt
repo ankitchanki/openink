@@ -70,6 +70,12 @@ object StickyFold {
             paint.color = markOn(e.fillArgb)
             canvas.drawLine(dx - s * 0.28f, dy - s * 0.28f, dx + s * 0.28f, dy + s * 0.28f, paint)
             canvas.drawLine(dx - s * 0.28f, dy + s * 0.28f, dx + s * 0.28f, dy - s * 0.28f, paint)
+            // Six-dot grab handle, visibly different from fold and delete.
+            val (mx, my) = StickyControls.moveCenter(e)
+            paint.style = Paint.Style.FILL
+            for (col in -1..0) for (row in -1..1) {
+                canvas.drawCircle(mx + (col + 0.5f) * s * 0.33f, my + row * s * 0.29f, s * 0.10f, paint)
+            }
         }
         canvas.restore()
     }

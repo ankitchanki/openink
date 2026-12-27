@@ -4,6 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -45,10 +46,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -59,6 +62,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
@@ -124,7 +130,8 @@ data class StickyStyle(
     )
 }
 
-/** A sticky note being typed in, in document coordinates; [regionKey] + [original] = an existing note. */
+/** A sticky note being typed in, in document coordinates; [regionKey] is its original page
+ * if paged; [original] is non-null only for an existing note. */
 data class StickyEditing(val element: StickyElement, val regionKey: String?, val original: StickyElement?)
 
 /** The live text field over the note on the page, at the page's zoom; the note grows with its text. */
@@ -135,6 +142,12 @@ fun StickyEditOverlay(
     value: TextFieldValue,
     onValueChange: (TextFieldValue) -> Unit,
     viewportTick: Int,
+    onFold: () -> Unit,
+    onDelete: () -> Unit,
+    onMoveStart: () -> Unit,
+    onMove: (dx: Float, dy: Float) -> Unit,
+    onMoveEnd: () -> Unit,
+    onMoveCancel: () -> Unit,
 ) {
     val e = editing.element
     val density = LocalDensity.current
@@ -145,6 +158,14 @@ fun StickyEditOverlay(
     val scale = surface.pxPerPt
     val left = surface.screenX(e.cx - e.width / 2)
     val top = surface.screenY(e.cy - e.height / 2)
+    // Fixed-size controls stay touchable even when a small note is zoomed far out.
+    // Prefer a header immediately above its paper; at the very top put it on the note instead.
+    val controlWidth = with(density) { 132.dp.toPx() }
+    val controlHeight = with(density) { 44.dp.toPx() }
+    val headerLeft = (left + e.width * scale - controlWidth).coerceIn(0f, (surface.width - controlWidth).coerceAtLeast(0f))
+    val headerTop = (if (top >= controlHeight) top - controlHeight else top)
+        .coerceIn(0f, (surface.height - controlHeight).coerceAtLeast(0f))
+    val headerOnPaper = headerTop + controlHeight > top + 1f
     val style = TextStyle(
         color = Color(e.textArgb).onFillAt(night, e.fillArgb),
         fontSize = with(density) { (e.fontSize * scale).toSp() },
@@ -168,6 +189,8 @@ fun StickyEditOverlay(
             .graphicsLayer { rotationZ = e.rotation; transformOrigin = TransformOrigin(0.5f, 0f) }
             .background(Color(e.fillArgb).fillAt(night))
             .border(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f))
+            // Tapping the blank body of this note is not an outside-canvas dismissal.
+            .clickable { focus.requestFocus() }
             .padding(with(density) { (StickyMeasure.pad(e) * scale).toDp() }),
         contentAlignment = when (e.valign) {
             "CENTER" -> Alignment.CenterStart
@@ -180,8 +203,57 @@ fun StickyEditOverlay(
             onValueChange = onValueChange,
             textStyle = style,
             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-            modifier = Modifier.fillMaxWidth().focusRequester(focus),
+            modifier = Modifier.fillMaxWidth()
+                .padding(top = if (headerOnPaper) 44.dp else 0.dp)
+                .focusRequester(focus),
         )
+    }
+
+    val latestMove by rememberUpdatedState(onMove)
+    val latestStart by rememberUpdatedState(onMoveStart)
+    val latestEnd by rememberUpdatedState(onMoveEnd)
+    val latestCancel by rememberUpdatedState(onMoveCancel)
+    val currentScale by rememberUpdatedState(scale)
+    var handleCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val c = Oi.colors
+    Row(
+        Modifier.offset { IntOffset(headerLeft.roundToInt(), headerTop.roundToInt()) }
+            .width(132.dp).height(44.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(c.field)
+            .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f), RoundedCornerShape(10.dp)),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(40.dp)
+                .hoverName("Move sticky note")
+                .onGloballyPositioned { handleCoordinates = it }
+                .pointerInput(e.id) {
+                    var lastRoot: Offset? = null
+                    fun root(point: Offset): Offset? = handleCoordinates?.takeIf { it.isAttached }?.localToRoot(point)
+                    detectDragGestures(
+                        onDragStart = { point -> lastRoot = root(point); latestStart() },
+                        onDragEnd = { lastRoot = null; latestEnd() },
+                        onDragCancel = { lastRoot = null; latestCancel() },
+                    ) { change, drag ->
+                        val now = root(change.position)
+                        val last = lastRoot
+                        // The header itself moves during the gesture. Root coordinates avoid
+                        // feeding the header's layout movement back as pen motion.
+                        val delta = if (now != null && last != null) now - last else drag
+                        lastRoot = now
+                        val px = currentScale
+                        if (px > 0f) latestMove(delta.x / px, delta.y / px)
+                        change.consume()
+                    }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            SymIcon(Sym.DragIndicator, tint = c.textMuted, size = 22.dp, contentDescription = "Move sticky note")
+        }
+        OiIconButton(Sym.Remove, "Fold sticky note", onFold, size = 40.dp, iconSize = 22.dp)
+        OiIconButton(Sym.Close, "Delete sticky note", onDelete, size = 40.dp, iconSize = 22.dp)
     }
 }
 

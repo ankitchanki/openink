@@ -1,6 +1,9 @@
 package io.github.parthkinkar.openink.ui
 
 import android.graphics.BitmapFactory
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -18,6 +21,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -32,12 +36,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
@@ -63,6 +72,8 @@ private class PreviewRequest(
     val owner: Any,
     val title: String,
     val point: Offset,
+    val target: Rect,
+    val bloomOnTarget: Boolean,
     val load: suspend () -> ImageBitmap?,
 )
 
@@ -98,7 +109,7 @@ internal fun StylusPreviewHost(
     var origin by remember { mutableStateOf(Offset.Zero) }
     BoxWithConstraints(modifier.fillMaxSize().onGloballyPositioned { origin = it.positionInRoot() }) {
         CompositionLocalProvider(LocalPreview provides state.takeIf { settings.hoverPreviews }) { content(this@BoxWithConstraints) }
-        val request = state.current
+        val request = state.current.takeIf { settings.hoverPreviews }
         if (request != null) key(request) {
             val bitmap by produceState<ImageBitmap?>(null, request) {
                 delay(PREVIEW_DELAY_MS)
@@ -113,11 +124,38 @@ internal fun StylusPreviewHost(
             bitmap?.let { image ->
                 val localPoint = request.point - origin
                 val density = LocalDensity.current.density
-                val p = previewPlacement(maxWidth.value, maxHeight.value, localPoint.x / density, localPoint.y / density)
+                val target = HoverTargetBounds(
+                    (request.target.left - origin.x) / density,
+                    (request.target.top - origin.y) / density,
+                    (request.target.right - origin.x) / density,
+                    (request.target.bottom - origin.y) / density,
+                )
+                val hostWidth = maxWidth.value
+                val hostHeight = maxHeight.value
+                val penX = localPoint.x / density
+                val penY = localPoint.y / density
+                val p = previewPlacement(hostWidth, hostHeight, penX, penY, target, overTarget = request.bloomOnTarget)
+                // One short spring per loaded request. The same owner keeps the same request
+                // while the pen moves, so it never continually restarts. Compose honors the
+                // system animator duration scale through the animation clock.
+                val bloom = remember { Animatable(0.45f) }
+                LaunchedEffect(Unit) {
+                    bloom.animateTo(1f, spring(dampingRatio = 0.68f, stiffness = Spring.StiffnessMediumLow))
+                }
                 val c = Oi.colors
                 val shape = RoundedCornerShape(14.dp)
                 Column(
                     Modifier.absoluteOffset(p.x.dp, p.y.dp).size(p.width.dp, p.height.dp)
+                        .graphicsLayer {
+                            val progress = bloom.value
+                            val t = hoverBloomTransform(p, hostWidth, hostHeight, penX, penY, progress)
+                            scaleX = t.scale
+                            scaleY = t.scale
+                            transformOrigin = TransformOrigin(t.pivotX, t.pivotY)
+                            translationX = t.dx * density
+                            translationY = t.dy * density
+                            alpha = ((progress - 0.45f) / 0.40f).coerceIn(0f, 1f)
+                        }
                         .shadow(12.dp, shape).clip(shape).background(c.card)
                         .border(1.dp, c.outline, shape).padding(10.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -144,18 +182,19 @@ internal fun StylusPreviewHost(
 internal fun Modifier.stylusPreview(
     title: String,
     enabled: Boolean = true,
+    bloomOnTarget: Boolean = false,
     load: suspend () -> ImageBitmap?,
 ): Modifier {
     val host = LocalPreview.current ?: return this
     val owner = remember { Any() }
     val currentTitle by rememberUpdatedState(title)
     val currentLoad by rememberUpdatedState(load)
-    var anchor by remember { mutableStateOf(Offset.Zero) }
+    var targetCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     DisposableEffect(host, owner, enabled) {
         onDispose { host.leave(owner) }
     }
     if (!enabled) return this
-    return this.onGloballyPositioned { anchor = it.positionInRoot() }
+    return this.onGloballyPositioned { targetCoordinates = it }
         .pointerInput(host, owner) {
             try {
                 awaitPointerEventScope {
@@ -166,8 +205,13 @@ internal fun Modifier.stylusPreview(
                             event.type == PointerEventType.Exit || event.changes.any { it.pressed } ->
                                 host.leave(owner)
                             stylus != null && host.current?.owner !== owner &&
-                                (event.type == PointerEventType.Enter || event.type == PointerEventType.Move) ->
-                                host.enter(PreviewRequest(owner, currentTitle, anchor + stylus.position, currentLoad))
+                                (event.type == PointerEventType.Enter || event.type == PointerEventType.Move) -> {
+                                val coordinates = targetCoordinates?.takeIf { it.isAttached }
+                                if (coordinates != null) {
+                                    host.enter(PreviewRequest(owner, currentTitle, coordinates.localToRoot(stylus.position),
+                                        coordinates.boundsInRoot(), bloomOnTarget, currentLoad))
+                                }
+                            }
                         }
                     }
                 }
@@ -180,20 +224,19 @@ internal fun Modifier.stylusPreview(
 // One bounded rendering queue for notebook hover previews. Never hold the shared disk
 // dispatcher while opening a PDF page, decoding a bitmap, or rendering annotations.
 @OptIn(ExperimentalCoroutinesApi::class)
-private val notebookPreviewThread = Dispatchers.Default.limitedParallelism(1)
+internal val notebookPreviewThread = Dispatchers.Default.limitedParallelism(1)
 
 /** Render the notebook's actual first page, including PDF and saved annotations, off the main thread. */
 @Composable
 internal fun Modifier.notebookStylusPreview(notebook: NotebookMeta, enabled: Boolean = true): Modifier {
     val app = LocalContext.current.applicationContext as OpeninkApp
-    return stylusPreview(notebook.title, enabled) { renderNotebookHoverPreview(app, notebook) }
+    return stylusPreview(notebook.title, enabled, bloomOnTarget = true) { renderNotebookHoverPreview(app, notebook) }
 }
 
-/** Shared, bounded raster path for the small library hover and large read-only editor preview. */
+/** Library hover keeps its original first-page rendering path. */
 internal suspend fun renderNotebookHoverPreview(
     app: OpeninkApp,
     notebook: NotebookMeta,
-    large: Boolean = false,
 ): ImageBitmap? {
     val store = app.notebookStore
     return renderPreviewOffDisk<ImageBitmap>(DiskDispatcher, notebookPreviewThread) read@{
@@ -203,14 +246,9 @@ internal suspend fun renderNotebookHoverPreview(
             val render = { BitmapFactory.decodeFile(thumbnail.path)?.asImageBitmap() }
             render
         } else {
-            val pages = store.readInfo(notebook.id).pages
-            // A recent notebook's large view should show where it was last left on this tablet.
-            // The ordinary library hover retains its existing first-page behavior.
-            val recentPage = if (large) app.viewStates.get(notebook.id)?.regionKey else null
-            val page = pages.firstOrNull { it.id == recentPage } ?: pages.firstOrNull() ?: return@read null
+            val page = store.readInfo(notebook.id).pages.firstOrNull() ?: return@read null
             val assets = store.assetsDir(notebook.id)
-            val width = if (large) editorHoverPreviewWidth(page.style.width, page.style.height)
-                else hoverPreviewWidth(page.style.width, page.style.height)
+            val width = hoverPreviewWidth(page.style.width, page.style.height)
             if (width == 0) return@read null
             val strokes = store.readStrokes(notebook.id, page.id)
             val elements = store.readPageElements(notebook.id, page.id)

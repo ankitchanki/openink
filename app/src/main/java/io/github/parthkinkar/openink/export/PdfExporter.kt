@@ -22,6 +22,7 @@ import io.github.parthkinkar.openink.canvas.PdfTones
 import io.github.parthkinkar.openink.canvas.StickyFold
 import io.github.parthkinkar.openink.canvas.SelectionMath
 import io.github.parthkinkar.openink.model.Element
+import io.github.parthkinkar.openink.model.RecallTapeElement
 import io.github.parthkinkar.openink.model.NotebookKind
 import io.github.parthkinkar.openink.model.Page
 import io.github.parthkinkar.openink.model.PdfBackground
@@ -327,7 +328,7 @@ object PdfExporter {
     ) {
         val save = canvas.save()
         canvas.concat(m)
-        for (e in StickyFold.opened(elements)) ElementPainter.draw(canvas, e, pictures) // folded notes show their text
+        for (e in StickyFold.opened(elements)) if (e !is RecallTapeElement) ElementPainter.draw(canvas, e, pictures) // folded notes show their text
         canvas.restoreToCount(save)
         val dim = io.github.parthkinkar.openink.canvas.TaskMarks.dimmer(elements)
         InkOrder.draw(canvas, strokes, dark) { stroke ->
@@ -336,6 +337,12 @@ object PdfExporter {
             renderer.draw(canvas, dim?.invoke(stroke) ?: stroke, m)
             canvas.restoreToCount(s)
         }
+        // Always export closed tape, even if this copy is revealed in the live editor.
+        // It is a visual study cover, not PDF redaction.
+        val tapeSave = canvas.save()
+        canvas.concat(m)
+        for (tape in elements.filterIsInstance<RecallTapeElement>()) ElementPainter.draw(canvas, tape, pictures)
+        canvas.restoreToCount(tapeSave)
     }
 
     internal fun contentBounds(strokes: List<Stroke>, elements: List<Element>): RectF? {

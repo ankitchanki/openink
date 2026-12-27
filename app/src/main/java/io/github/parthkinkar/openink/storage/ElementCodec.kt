@@ -3,6 +3,8 @@ package io.github.parthkinkar.openink.storage
 import io.github.parthkinkar.openink.model.Element
 import io.github.parthkinkar.openink.model.ImageElement
 import io.github.parthkinkar.openink.model.PdfPageElement
+import io.github.parthkinkar.openink.model.RecallTapeElement
+import io.github.parthkinkar.openink.model.TapeEdge
 import io.github.parthkinkar.openink.model.ShapeElement
 import io.github.parthkinkar.openink.model.ShapeKind
 import io.github.parthkinkar.openink.model.StickyElement
@@ -50,6 +52,7 @@ object ElementCodec {
             is ShapeElement -> o.put("type", "shape").put("shape", e.shape.name)
                 .put("stroke", e.strokeArgb).put("strokeWidth", e.strokeWidth.toDouble())
                 .put("fill", e.fillArgb ?: JSONObject.NULL).put("lineStyle", e.lineStyle)
+            is RecallTapeElement -> o.put("type", "recallTape").put("fill", e.opaqueArgb).put("edge", e.edge.name)
             is StickyElement -> o.put("type", "sticky").put("text", e.text)
                 .put("fontSize", e.fontSize.toDouble()).put("color", e.textArgb).put("fill", e.fillArgb)
                 .put("baseHeight", e.baseHeight.toDouble())
@@ -109,6 +112,10 @@ object ElementCodec {
                 fillArgb = if (o.isNull("fill")) null else o.optInt("fill"),
                 lineStyle = o.optString("lineStyle", "SOLID"),
             )
+            "recallTape" -> if (listOf(cx, cy, w, h, rot).all { it.isFinite() } && w > 0f && h > 0f) RecallTapeElement(
+                id, cx, cy, w, h, rot, o.optInt("fill", 0xFFF2C94C.toInt()) or 0xFF000000.toInt(),
+                TapeEdge.entries.firstOrNull { it.name == o.optString("edge") } ?: TapeEdge.STRAIGHT,
+            ) else null
             "sticky" -> StickyElement(
                 id, cx, cy, w, h, rot, o.optString("text"), o.optDouble("fontSize", 16.0).toFloat(),
                 textArgb = o.optInt("color", 0xFF1B1B1F.toInt()), fillArgb = o.optInt("fill", 0xFFFFE08A.toInt()),

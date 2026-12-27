@@ -20,6 +20,8 @@ import android.util.LruCache
 import io.github.parthkinkar.openink.model.Element
 import io.github.parthkinkar.openink.model.ImageElement
 import io.github.parthkinkar.openink.model.PdfPageElement
+import io.github.parthkinkar.openink.model.RecallTapeElement
+import io.github.parthkinkar.openink.model.TapeEdge
 import io.github.parthkinkar.openink.model.ShapeElement
 import io.github.parthkinkar.openink.model.ShapeKind
 import io.github.parthkinkar.openink.model.StickyElement
@@ -120,11 +122,44 @@ object ElementPainter {
             is TextElement -> drawText(canvas, box, e, hiddenWords)
             is ShapeElement -> drawShape(canvas, box, e)
             is StickyElement -> drawSticky(canvas, box, e)
+            is RecallTapeElement -> drawRecallTape(canvas, box, e)
             is io.github.parthkinkar.openink.model.TableElement -> Tables.draw(canvas, box, e)
             is io.github.parthkinkar.openink.model.TaskMarkElement -> TaskMarks.draw(canvas, e)
             is io.github.parthkinkar.openink.model.LinkMarkElement -> LinkMarks.draw(canvas, e)
         }
         canvas.restoreToCount(save)
+    }
+
+    /** Opaque tape face with straight or decorative cut ends. */
+    private fun drawRecallTape(canvas: Canvas, box: RectF, tape: RecallTapeElement) {
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = tape.opaqueArgb }
+        if (tape.edge == TapeEdge.STRAIGHT) {
+            canvas.drawRect(box, paint)
+            return
+        }
+        val a = minOf(3f, box.width() / 8, box.height() / 5)
+        val n = (box.height() / 6f).toInt().coerceIn(1, 120)
+        val step = box.height() / n
+        val path = Path().apply {
+            moveTo(box.left + a, box.top)
+            lineTo(box.right - a, box.top)
+            fun end(x: Float, outer: Float, start: Float, dy: Float) {
+                for (i in 0 until n) {
+                    val y = start + i * dy
+                    if (tape.edge == TapeEdge.ZIGZAG) {
+                        lineTo(outer, y + dy / 2)
+                        lineTo(x, y + dy)
+                    } else {
+                        quadTo(outer, y + dy / 2, x, y + dy)
+                    }
+                }
+            }
+            end(box.right - a, box.right, box.top, step)
+            lineTo(box.left + a, box.bottom)
+            end(box.left + a, box.left, box.bottom, -step)
+            close()
+        }
+        canvas.drawPath(path, paint)
     }
 
     private fun drawBitmapOrPlaceholder(canvas: Canvas, box: RectF, bitmap: Bitmap?) {

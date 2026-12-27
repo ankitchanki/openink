@@ -104,7 +104,7 @@ fun SettingsPanel(
                 CardDivider()
                 PanelSwitchRow(
                     "Select tools with pen hover",
-                    "Hold the S Pen above a drawing tool for half a second to select it and show its settings.",
+                    "Hold the S Pen above a drawing tool for half a second to select it and show its settings, or above Pages and Search to open them.",
                     settings.hoverToolSelection, repo::setHoverToolSelection,
                 )
                 CardDivider()
@@ -130,7 +130,7 @@ fun SettingsPanel(
                                 Text("$shown of ${settings.toolOrder.size} shown", style = OiType.Caps.copy(fontSize = 11.5.sp, letterSpacing = 0.sp), color = Oi.colors.onPrimarySoft)
                             }
                         }
-                        Text("Drag to reorder. Switch off or hold a toolbar icon to hide it; restore it with the toolbar arrow.", style = OiType.Meta, color = Oi.colors.textMuted)
+                        Text("Drag to reorder. Switch off, or hold and drag a toolbar icon to the bin to hide it; restore it with the toolbar arrow.", style = OiType.Meta, color = Oi.colors.textMuted)
                     }
                     SmallPill(onClick = repo::resetToolbar, height = 34.dp, padding = PaddingValues(start = 10.dp, end = 12.dp), border = false) {
                         SymIcon(Sym.RestartAlt, size = 17.dp, tint = Oi.colors.textMuted)
@@ -431,6 +431,7 @@ private fun PositionPill(current: ToolbarPosition, onPick: (ToolbarPosition) -> 
 
 private fun ToolId.sym(): String = when (this) {
     ToolId.PEN -> Sym.InkPen
+    ToolId.TAPE -> Sym.VisibilityOff
     ToolId.HIGHLIGHTER -> Sym.BorderColor
     ToolId.ERASER -> Sym.InkEraser
     ToolId.LASSO -> Sym.LassoSelect

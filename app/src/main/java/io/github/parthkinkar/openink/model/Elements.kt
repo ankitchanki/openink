@@ -9,7 +9,8 @@ package io.github.parthkinkar.openink.model
  * a new kind only has to say how it's drawn (canvas/ElementPainter.kt) and saved (ElementCodec).
  *
  * Elements are immutable: an edit replaces the element with a changed copy (same [id]), which keeps
- * undo simple. They are drawn underneath the ink, so you can write on pictures and PDF pages.
+ * undo simple. They are generally drawn underneath the ink, so you can write on pictures and PDF pages.
+ * Recall tape is an overlay above ink, for studying (not redaction).
  */
 sealed class Element {
     abstract val id: String
@@ -99,6 +100,28 @@ data class ShapeElement(
         copy(cx = cx, cy = cy, width = width, height = height, rotation = rotation, strokeWidth = strokeWidth * scaleOf(width))
 
     private fun scaleOf(newWidth: Float) = if (width > 0f) newWidth / width else 1f
+}
+
+/** Decorative edge of an opaque study tape. */
+enum class TapeEdge(val label: String) { STRAIGHT("Straight"), ZIGZAG("Zigzag"), SQUIGGLY("Squiggly") }
+
+data class RecallTapeStyle(val argb: Int = 0xFFF2C94C.toInt(), val edge: TapeEdge = TapeEdge.STRAIGHT) {
+    val opaqueArgb get() = argb or 0xFF000000.toInt()
+}
+
+/** A non-destructive answer cover. Reveal/hover state is deliberately never serialized. */
+data class RecallTapeElement(
+    override val id: String,
+    override val cx: Float, override val cy: Float,
+    override val width: Float, override val height: Float,
+    override val rotation: Float,
+    val fillArgb: Int,
+    val edge: TapeEdge = TapeEdge.STRAIGHT,
+) : Element() {
+    override fun placed(cx: Float, cy: Float, width: Float, height: Float, rotation: Float) =
+        copy(cx = cx, cy = cy, width = width, height = height, rotation = rotation)
+
+    val opaqueArgb get() = fillArgb or 0xFF000000.toInt()
 }
 
 /**

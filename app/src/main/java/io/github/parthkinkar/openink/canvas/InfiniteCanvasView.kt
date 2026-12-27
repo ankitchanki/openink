@@ -309,6 +309,7 @@ class InfiniteCanvasView(context: Context) : InkSurfaceView(context) {
             }
             drawFinished(canvas, inks, line, night, night || NightMode.isDarkPaper(style.paperArgb), docToScreen)
         }
+        drawRecallTapes(canvas, shown.flatMap { it.elements }, night)
         canvas.restoreToCount(save)
     }
 

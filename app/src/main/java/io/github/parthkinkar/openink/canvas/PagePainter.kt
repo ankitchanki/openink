@@ -10,6 +10,7 @@ import android.graphics.Typeface
 import androidx.ink.rendering.android.canvas.CanvasStrokeRenderer
 import androidx.ink.strokes.Stroke
 import io.github.parthkinkar.openink.model.Element
+import io.github.parthkinkar.openink.model.RecallTapeElement
 import io.github.parthkinkar.openink.model.PageStyle
 import io.github.parthkinkar.openink.model.PageTemplate
 import io.github.parthkinkar.openink.model.PdfBackground
@@ -252,11 +253,12 @@ object PagePainter {
             canvas.drawColor(style.paperArgb)
             drawPattern(canvas, style, visible, scale)
         }
-        NightMode.drawElements(canvas, elements, night, invertPictures) { ElementPainter.draw(canvas, it, assets) }
+        NightMode.drawElements(canvas, elements.filterNot { it is RecallTapeElement }, night, invertPictures) { ElementPainter.draw(canvas, it, assets) }
         val dim = TaskMarks.dimmer(elements)
         InkOrder.draw(canvas, strokes, dark = night || isDark(style.paperArgb)) { stroke ->
             (if (night) NightMode.ink(stroke) else stroke).let { renderer.draw(canvas, dim?.invoke(it) ?: it, matrix) }
         }
+        NightMode.drawElements(canvas, elements.filterIsInstance<RecallTapeElement>(), night, invertPictures) { ElementPainter.draw(canvas, it, assets) }
         return bitmap
     }
 
@@ -301,10 +303,11 @@ object PagePainter {
             }
         }
         drawPaper(canvas, style, pxPerPt = scale, background = background) // pxPerPt keeps lines visible when small
-        for (e in elements) ElementPainter.draw(canvas, e, assets)
+        for (e in elements) if (e !is RecallTapeElement) ElementPainter.draw(canvas, e, assets)
         val dim = TaskMarks.dimmer(elements)
         val dark = PdfTones.isDark(pdf?.first, pdf?.second) ?: isDark(style.paperArgb)
         InkOrder.draw(canvas, strokes, dark) { renderer.draw(canvas, dim?.invoke(it) ?: it, matrix) }
+        for (tape in elements.filterIsInstance<RecallTapeElement>()) ElementPainter.draw(canvas, tape, assets)
         return bitmap
     }
 }

@@ -66,6 +66,7 @@ enum class ToolbarPosition(val label: String) { TOP("Top"), BOTTOM("Bottom"), LE
  */
 enum class ToolId(val label: String) {
     PEN("Pen"),
+    TAPE("Recall tape"),
     HIGHLIGHTER("Highlighter"),
     ERASER("Eraser"),
     LASSO("Lasso select"),

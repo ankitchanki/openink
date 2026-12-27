@@ -22,9 +22,17 @@ object RightToolbarPins {
     fun chosen(saved: List<RightToolbarAction>?, compact: Boolean, viewOnly: Boolean): List<RightToolbarAction> =
         saved ?: if (!compact || viewOnly) wideDefaults else emptyList()
 
-    /** Newly pinned actions get priority; unpinning leaves the others in their original order. */
+    /** In portrait the default inline row may be empty, but its editable pins are still the
+     * same four defaults. A first pin in portrait must never erase the wide-layout defaults. */
+    fun forCustomization(saved: List<RightToolbarAction>?): List<RightToolbarAction> = saved ?: wideDefaults
+
+    /** Add after existing pins: a new shortcut never evicts one just because the row is full. */
     fun toggle(pins: List<RightToolbarAction>, action: RightToolbarAction): List<RightToolbarAction> =
-        if (action in pins) pins - action else listOf(action) + pins
+        if (action in pins) pins - action else pins + action
+
+    /** All available pins not fitting the initial dock, in their saved order, feed the expand strip. */
+    fun overflow(pins: List<RightToolbarAction>, available: Set<RightToolbarAction>, inline: Set<RightToolbarAction>): List<RightToolbarAction> =
+        pins.distinct().filter { it in available && it !in inline }
 
     fun move(pins: List<RightToolbarAction>, action: RightToolbarAction, delta: Int): List<RightToolbarAction> {
         val from = pins.indexOf(action)
@@ -34,10 +42,13 @@ object RightToolbarPins {
     }
 
     /** Reserve room for the left dock and drawing tools. A wider reading layout has more space. */
-    fun slots(widthDp: Int, compact: Boolean, viewOnly: Boolean): Int = when {
-        !compact -> 4
-        viewOnly -> ((widthDp - 180) / 48).coerceIn(1, 4)
-        else -> ((widthDp - 300) / 48).coerceIn(0, 3)
+    fun slots(widthDp: Int, compact: Boolean, viewOnly: Boolean, extraLeftControls: Int = 0): Int {
+        val reserved = extraLeftControls.coerceAtLeast(0) * 42
+        return when {
+            !compact -> 4
+            viewOnly -> ((widthDp - 180 - reserved) / 48).coerceIn(1, 4)
+            else -> ((widthDp - 300 - reserved) / 48).coerceIn(0, 3)
+        }
     }
 
     /**

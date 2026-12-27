@@ -28,6 +28,11 @@ class HoverToolSelectionTest {
     }
 
     @Test
+    fun exactlyPagesAndSearchAreAllowedNavigationHoverActions() {
+        assertEquals(setOf(NavigationHoverTarget.PAGES, NavigationHoverTarget.SEARCH), NavigationHoverTarget.entries.toSet())
+    }
+
+    @Test
     fun oneTimerAndOneSelectionPerContinuousHover() {
         val dwell = HoverToolDwell()
         assertEquals(HoverDwellAction.START, dwell.update(hoverMotion = true, stylusInside = true, cancel = false))

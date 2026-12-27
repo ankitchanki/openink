@@ -4,12 +4,14 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -37,7 +40,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.parthkinkar.openink.canvas.PagedCanvasView
@@ -63,7 +68,7 @@ internal fun PagesSidebar(
     val pages = remember(canvas, tick) { canvas.pageList() }
     val highlighted = remember(canvas, tick) { canvas.highlightedPageIds() }
     val shown = remember(pages, highlighted, filter) { sidebarPages(pages, highlighted, filter) }
-    val current = shown.indexOfFirst { it.page.id == currentPageId }
+    val current = remember(shown, currentPageId) { shown.indexOfFirst { it.page.id == currentPageId } }
     val list = rememberLazyListState(initialFirstVisibleItemIndex = current.coerceAtLeast(0))
     // On filtering, land at the current page when it passes the filter, otherwise start at the top.
     LaunchedEffect(filter) {
@@ -71,7 +76,7 @@ internal fun PagesSidebar(
     }
     // Follow document navigation without constantly snapping while somebody browses the sidebar.
     LaunchedEffect(currentPageId) {
-        if (current >= 0 && list.layoutInfo.visibleItemsInfo.none { it.key == currentPageId }) {
+        if (current >= 0 && !list.isScrollInProgress && list.layoutInfo.visibleItemsInfo.none { it.key == currentPageId }) {
             list.scrollToItem(current)
         }
     }
@@ -101,27 +106,28 @@ internal fun PagesSidebar(
                 )
                 OiIconButton(Sym.Close, "Close Pages sidebar", onClose, size = 30.dp, iconSize = 17.dp, background = Color.Transparent)
             }
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 5.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                SidebarAction(Sym.GridView, "All pages", filter == PagesSidebarFilter.ALL) { filter = PagesSidebarFilter.ALL }
-                SidebarAction(Sym.Bookmark, "Bookmarked pages", filter == PagesSidebarFilter.BOOKMARKED) { filter = PagesSidebarFilter.BOOKMARKED }
-                SidebarAction(Sym.InkHighlighter, "Highlighted pages", filter == PagesSidebarFilter.HIGHLIGHTED) { filter = PagesSidebarFilter.HIGHLIGHTED }
+            // Keep navigation actions in one row. Fit all five on the standard-width sidebar;
+            // on a particularly narrow split pane, scroll the row instead of shrinking the icons.
+            BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 5.dp)) {
+                val count = if (showOutlineShortcut) 5 else 4
+                val buttonWidth = ((maxWidth.value - 2f * (count - 1)) / count).toInt().coerceIn(31, 42).dp
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterHorizontally),
+                ) {
+                    SidebarAction(Sym.GridView, "All pages", filter == PagesSidebarFilter.ALL, buttonWidth) { filter = PagesSidebarFilter.ALL }
+                    SidebarAction(Sym.Bookmark, "Bookmarked pages", filter == PagesSidebarFilter.BOOKMARKED, buttonWidth) { filter = PagesSidebarFilter.BOOKMARKED }
+                    SidebarAction(Sym.InkHighlighter, "Highlighted pages", filter == PagesSidebarFilter.HIGHLIGHTED, buttonWidth) { filter = PagesSidebarFilter.HIGHLIGHTED }
+                    SidebarAction(Sym.GridOn, "Full Page Organizer", false, buttonWidth) { onOrganizer(false) }
+                    if (showOutlineShortcut) SidebarAction(Sym.MenuBook, "PDF Outline (search chapters)", false, buttonWidth) { onOrganizer(true) }
+                }
             }
-            Row(
-                Modifier.fillMaxWidth().padding(5.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                SidebarAction(Sym.GridOn, "Full Page Organizer", false) { onOrganizer(false) }
-                if (showOutlineShortcut) SidebarAction(Sym.MenuBook, "PDF Outline (search chapters)", false) { onOrganizer(true) }
-                Text(
-                    "${shown.size}/${pages.size}",
-                    color = c.textMuted, style = OiType.Meta.copy(fontSize = 10.sp),
-                    modifier = Modifier.weight(1f).align(Alignment.CenterVertically),
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-            }
+            Text(
+                "${shown.size}/${pages.size}",
+                color = c.textMuted, style = OiType.Meta.copy(fontSize = 10.sp),
+                modifier = Modifier.align(Alignment.CenterHorizontally).padding(vertical = 4.dp),
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
             Box(Modifier.fillMaxWidth().height(1.dp).background(c.outline))
             if (shown.isEmpty()) {
                 Text(
@@ -157,12 +163,12 @@ internal fun PagesSidebar(
 }
 
 @Composable
-private fun RowScope.SidebarAction(sym: String, label: String, selected: Boolean, onClick: () -> Unit) {
+private fun SidebarAction(sym: String, label: String, selected: Boolean, width: Dp, onClick: () -> Unit) {
     val c = Oi.colors
     Box(
-        Modifier.weight(1f).height(36.dp).clip(RoundedCornerShape(9.dp))
+        Modifier.width(width).height(36.dp).clip(RoundedCornerShape(9.dp))
             .background(if (selected) c.primarySoft else c.field)
-            .hoverName(label).clickable(onClick = onClick),
+            .hoverName(label).clickable(role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         SymIcon(sym, size = 19.dp, tint = if (selected) c.onPrimarySoft else c.textMuted, filled = selected, contentDescription = label)
