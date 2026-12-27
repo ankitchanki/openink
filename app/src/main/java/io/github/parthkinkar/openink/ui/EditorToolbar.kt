@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
@@ -27,6 +28,7 @@ import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -268,6 +270,8 @@ internal fun RightCluster(
     /** The panel's last part: [PageActions] of the page on screen, or of the canvas. */
     pageActions: @Composable (close: () -> Unit) -> Unit,
     compact: Boolean = false,
+    /** Space for the visible secondary toolbar on portrait screens. */
+    menuClearance: Dp = 0.dp,
     /** The to-do panel: whether it's open, and its button. */
     tasksOpen: Boolean = false,
     onTasks: (() -> Unit)? = null,
@@ -322,7 +326,7 @@ internal fun RightCluster(
             }
         }
         if (panel) {
-            ClusterPanel(alignEnd = true, width = 264.dp, onDismiss = { panel = false }) {
+            ClusterPanel(alignEnd = true, width = 264.dp, onDismiss = { panel = false }, extraGap = menuClearance) {
                 if (!buttons) {
                     if (onFocus != null) {
                         val fSub = if (focus != null && focus.status != FocusStatus.IDLE) {
@@ -377,17 +381,27 @@ private fun PanelTrigger(sym: String, label: String, open: Boolean, dot: Boolean
 
 /** A cluster's panel: a 2.0 card just below the cluster, lined up with its outer edge. */
 @Composable
-internal fun ClusterPanel(alignEnd: Boolean, width: Dp, onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+internal fun ClusterPanel(
+    alignEnd: Boolean, width: Dp, onDismiss: () -> Unit, extraGap: Dp = 0.dp,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     val density = LocalDensity.current
     val room = 24.dp
-    val provider = remember(alignEnd, density) {
-        BelowCluster(alignEnd, gap = with(density) { 8.dp.roundToPx() }, pad = with(density) { room.roundToPx() })
+    val gap = 8.dp + extraGap
+    val provider = remember(alignEnd, density, gap) {
+        BelowCluster(alignEnd, gap = with(density) { gap.roundToPx() }, pad = with(density) { room.roundToPx() })
     }
+    // When pushed below the secondary bar, leave the remaining panel scrollable rather than clipped.
+    val extraHeightLimit = if (extraGap > 0.dp) {
+        val maxHeight = (LocalConfiguration.current.screenHeightDp.dp - 6.dp - 52.dp - gap - room * 2 - 12.dp)
+            .coerceAtLeast(96.dp)
+        Modifier.heightIn(max = maxHeight)
+    } else Modifier
     val c = Oi.colors
     val shape = RoundedCornerShape(24.dp)
     Popup(popupPositionProvider = provider, onDismissRequest = onDismiss, properties = PopupProperties(focusable = true)) {
         Column(
-            Modifier.padding(room).width(width)
+            Modifier.padding(room).width(width).then(extraHeightLimit)
                 .shadow(18.dp, shape, ambientColor = Color.Black, spotColor = Color.Black)
                 .clip(shape).background(c.card).border(1.dp, c.outline, shape)
                 .verticalScroll(rememberScrollState())
@@ -398,7 +412,7 @@ internal fun ClusterPanel(alignEnd: Boolean, width: Dp, onDismiss: () -> Unit, c
     }
 }
 
-private class BelowCluster(val alignEnd: Boolean, val gap: Int, val pad: Int) : PopupPositionProvider {
+internal class BelowCluster(val alignEnd: Boolean, val gap: Int, val pad: Int) : PopupPositionProvider {
     override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize, layoutDirection: LayoutDirection, popupContentSize: IntSize): IntOffset {
         val w = popupContentSize.width - 2 * pad
         val x = if (alignEnd) anchorBounds.right - w else anchorBounds.left

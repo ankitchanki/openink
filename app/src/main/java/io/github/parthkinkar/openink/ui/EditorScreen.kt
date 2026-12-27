@@ -1355,7 +1355,10 @@ fun EditorScreen(
     pageConfirm?.let { PageConfirmDialog(surface, it) { pageConfirm = null } }
     // Narrow screens (portrait): the clusters fold into a panel button each, so they and the
     // toolbar fit in one row.
-    val compactClusters = LocalConfiguration.current.screenWidthDp < 1100
+    val configuration = LocalConfiguration.current
+    val compactClusters = configuration.screenWidthDp < 1100
+    val portraitToolSettings = configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT &&
+        position == ToolbarPosition.TOP && optionsOpen && !viewOnly
     val rightCluster: @Composable () -> Unit = {
       FocusScope { focus ->
        Box {
@@ -1374,6 +1377,7 @@ fun EditorScreen(
             onExport = { showExport = true },
             pageActions = { close -> PageActions(surface, viewportTick, close, onTemplate = { showTemplateEditor = true }, onSaveTemplate = { commitTyping(); templatePageId = it }, onConfirm = { commitTyping(); pageConfirm = it }) },
             compact = compactClusters,
+            menuClearance = if (portraitToolSettings) BarSpan else 0.dp,
             record = RecordButtonUi(recordingNow, recordings.open) { commitTyping(); recordings.open = !recordings.open },
             tasksOpen = tasksPanel,
             onTasks = { commitTyping(); tasksPanel = !tasksPanel; if (tasksPanel) { relatedPanel = false; marksPanel = false; aiPanel = null } },
