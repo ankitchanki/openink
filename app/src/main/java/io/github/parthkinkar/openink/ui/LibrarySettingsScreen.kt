@@ -816,6 +816,16 @@ private fun NotebooksCategoryContent(
                     }
                 }
                 SettingsInsetRule()
+                Box(Modifier.flashScrollTarget(highlightedId == "notebooks_hover_tool")) {
+                    SettingsSwitchRow(
+                        title = "Select tools with pen hover",
+                        hint = "Hold the S Pen over a drawing tool for half a second to select it and show its settings. No action buttons are activated.",
+                        checked = settings.hoverToolSelection,
+                        onChange = repo::setHoverToolSelection,
+                        highlighted = highlightedId == "notebooks_hover_tool",
+                    )
+                }
+                SettingsInsetRule()
                 Box(Modifier.flashScrollTarget(highlightedId == "notebooks_tools")) {
                     Row(
                         Modifier
@@ -1241,6 +1251,7 @@ private fun settingsSearchIndex(): List<SettingsSearchEntry> = listOf(
     SettingsSearchEntry("appearance_darken_pics", "Darken pictures in night mode", "Appearance", SettingsCategory.APPEARANCE, "dark paper invert images"),
     SettingsSearchEntry("appearance_night_black", "Black background in night mode", "Appearance", SettingsCategory.APPEARANCE, "dark paper amoled oled pure"),
     SettingsSearchEntry("notebooks_position", "Toolbar position", "Notebooks › Toolbar", SettingsCategory.NOTEBOOKS, "top bottom left right"),
+    SettingsSearchEntry("notebooks_hover_tool", "Select tools with pen hover", "Notebooks › Toolbar", SettingsCategory.NOTEBOOKS, "s pen stylus hover select dwell switch tools settings"),
     SettingsSearchEntry("notebooks_tools", "Tools order and visibility", "Notebooks › Toolbar", SettingsCategory.NOTEBOOKS, "pen highlighter eraser lasso shapes reset"),
     SettingsSearchEntry("notebooks_pressure", "Pressure", "Notebooks › Pen and eraser", SettingsCategory.NOTEBOOKS, "pen width thickness sensitivity force"),
     SettingsSearchEntry("notebooks_back_to_pen", "Back to the pen after erasing", "Notebooks › Pen and eraser", SettingsCategory.NOTEBOOKS, "eraser pen switch"),

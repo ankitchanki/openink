@@ -21,7 +21,7 @@ object StickyFold {
         else elements.map { if (it is StickyElement) it.opened() else it }
 
     /** Side of the fold button, in points: it sits in the note's margin. */
-    private fun buttonSize(e: StickyElement) = StickyMeasure.pad(e).coerceIn(9f, 18f)
+    private fun buttonSize(e: StickyElement) = StickyControls.buttonSize(e)
 
     /**
      * Whether a point (the note's region coordinates) is on what folds or opens the note: the whole
@@ -48,7 +48,7 @@ object StickyFold {
     }
 
     /** The fold button of an open note (on screen only): a small bar, like a window's minimise button. */
-    fun drawButton(canvas: Canvas, e: StickyElement) {
+    fun drawButton(canvas: Canvas, e: StickyElement, showDelete: Boolean = false) {
         val s = buttonSize(e)
         canvas.save()
         canvas.translate(e.cx, e.cy)
@@ -60,6 +60,17 @@ object StickyFold {
         val cx = e.width / 2 - s * 0.7f
         val cy = -e.height / 2 + s * 0.7f
         canvas.drawLine(cx - s * 0.3f, cy, cx + s * 0.3f, cy, paint)
+        if (showDelete) {
+            val (dx, dy) = StickyControls.deleteCenter(e)
+            // A circle gives the separate X a clearly defined target; fold stays a small bar.
+            paint.style = Paint.Style.FILL
+            paint.color = (markOn(e.fillArgb) and 0x00FFFFFF) or 0x28000000
+            canvas.drawCircle(dx, dy, s * 0.6f, paint)
+            paint.style = Paint.Style.STROKE
+            paint.color = markOn(e.fillArgb)
+            canvas.drawLine(dx - s * 0.28f, dy - s * 0.28f, dx + s * 0.28f, dy + s * 0.28f, paint)
+            canvas.drawLine(dx - s * 0.28f, dy + s * 0.28f, dx + s * 0.28f, dy - s * 0.28f, paint)
+        }
         canvas.restore()
     }
 

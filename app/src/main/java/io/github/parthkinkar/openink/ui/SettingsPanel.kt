@@ -102,6 +102,12 @@ fun SettingsPanel(
                     PositionPill(settings.toolbarPosition, repo::setToolbarPosition)
                 }
                 CardDivider()
+                PanelSwitchRow(
+                    "Select tools with pen hover",
+                    "Hold the S Pen above a drawing tool for half a second to select it and show its settings.",
+                    settings.hoverToolSelection, repo::setHoverToolSelection,
+                )
+                CardDivider()
                 val shown = settings.toolOrder.count { it !in settings.hiddenTools }
                 Row(
                     Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 12.dp),
@@ -118,7 +124,7 @@ fun SettingsPanel(
                                 Text("$shown of ${settings.toolOrder.size} shown", style = OiType.Caps.copy(fontSize = 11.5.sp, letterSpacing = 0.sp), color = Oi.colors.onPrimarySoft)
                             }
                         }
-                        Text("Drag the handle to reorder. Switch off to hide from the toolbar.", style = OiType.Meta, color = Oi.colors.textMuted)
+                        Text("Drag to reorder. Switch off or hold a toolbar icon to hide it; restore it with the toolbar arrow.", style = OiType.Meta, color = Oi.colors.textMuted)
                     }
                     SmallPill(onClick = repo::resetToolbar, height = 34.dp, padding = PaddingValues(start = 10.dp, end = 12.dp), border = false) {
                         SymIcon(Sym.RestartAlt, size = 17.dp, tint = Oi.colors.textMuted)

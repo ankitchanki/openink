@@ -17,7 +17,9 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
@@ -27,6 +29,7 @@ import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -86,6 +89,8 @@ import io.github.parthkinkar.openink.canvas.WidthKind
 import io.github.parthkinkar.openink.canvas.WidthPresets
 import io.github.parthkinkar.openink.model.ShapeKind
 import io.github.parthkinkar.openink.settings.ToolId
+import io.github.parthkinkar.openink.settings.RightToolbarAction as RightAction
+import io.github.parthkinkar.openink.settings.RightToolbarPins
 import io.github.parthkinkar.openink.storage.ClipEntry
 
 /*
@@ -232,7 +237,7 @@ internal fun SideCluster(
                     if (!viewOnly) {
                         BarButton(onClick = onSettings, name = "Settings") { SettingsGearIcon() }
                     }
-                    Box {
+                    Box(Modifier.editorNotebookPickerHover(enabled = !picking) { picking = true }) {
                         ClusterButton(Sym.MenuBook, "Switch notebook") { picking = true }
                         NotePickerMenu(notebookId, expanded = picking, onDismiss = { picking = false }, onPick = onOpenNotebook)
                     }
@@ -256,9 +261,9 @@ internal fun SideCluster(
 }
 
 /**
- * The top-right counterpart of [SideCluster]: focus timer, recording, night mode, view-only and a ⋯
- * button; everything else is in the panel that one opens. [compact] (portrait): only the ⋯ button,
- * with all of it in the panel, except in view-only, where the toolbar leaves room for the buttons.
+ * The top-right counterpart of [SideCluster]. The default dock follows the original responsive
+ * layout; users can pin safe shortcuts and reorder them in More options. Unavailable or overflowing
+ * pins stay saved. Active timers, recording, and the exit-view-only control remain reachable.
  */
 @Composable
 internal fun RightCluster(
@@ -266,8 +271,15 @@ internal fun RightCluster(
     night: Boolean, onNight: (Boolean) -> Unit,
     onExport: () -> Unit,
     /** The panel's last part: [PageActions] of the page on screen, or of the canvas. */
-    pageActions: @Composable (close: () -> Unit) -> Unit,
+    pageActions: @Composable (close: () -> Unit, inline: Set<RightAction>) -> Unit,
     compact: Boolean = false,
+    /** Space for the visible secondary toolbar on portrait screens. */
+    menuClearance: Dp = 0.dp,
+    savedPins: List<RightAction>? = null,
+    onSetPins: (List<RightAction>?) -> Unit = {},
+    onCustomizeTools: () -> Unit = {},
+    onPageTemplate: () -> Unit,
+    onSaveCurrentTemplate: (() -> Unit)? = null,
     /** The to-do panel: whether it's open, and its button. */
     tasksOpen: Boolean = false,
     onTasks: (() -> Unit)? = null,
@@ -291,40 +303,73 @@ internal fun RightCluster(
     onNotesHidden: ((Boolean) -> Unit)? = null,
 ) {
     var panel by remember { mutableStateOf(false) }
-    // Switching view-only from the panel closes it (the buttons move inline).
-    LaunchedEffect(viewOnly) { panel = false }
-    // Leaving view-only is one tap, also in portrait: there the buttons show too.
-    val buttons = !compact || viewOnly
-    val dot = splitOpen || notesHidden || tasksOpen || relatedOpen || marksOpen || (!buttons && night)
+    var customizing by remember { mutableStateOf(false) }
+    LaunchedEffect(viewOnly) { panel = false; customizing = false }
+    LaunchedEffect(panel) { if (!panel) customizing = false }
+
+    val pins = RightToolbarPins.chosen(savedPins, compact, viewOnly)
+    val available = buildSet {
+        if (onFocus != null) add(RightAction.FOCUS)
+        if (record != null) add(RightAction.RECORD)
+        add(RightAction.NIGHT)
+        add(RightAction.VIEW_ONLY)
+        add(RightAction.SPLIT)
+        if (onNotesHidden != null) add(RightAction.HIDE_NOTES)
+        if (onMarks != null) add(RightAction.MARKS)
+        if (onTasks != null) add(RightAction.TASKS)
+        if (onRelated != null) add(RightAction.RELATED)
+        if (!viewOnly) {
+            add(RightAction.EXPORT)
+            add(RightAction.TEMPLATE)
+            if (onSaveCurrentTemplate != null) add(RightAction.SAVE_TEMPLATE)
+        }
+    }
+    val required = buildSet {
+        if (record?.live != null) add(RightAction.RECORD)
+        if (focus != null && focus.status != FocusStatus.IDLE) add(RightAction.FOCUS)
+        if (viewOnly) add(RightAction.VIEW_ONLY)
+    }
+    val width = LocalConfiguration.current.screenWidthDp
+    val inline = RightToolbarPins.visible(pins, available, required, RightToolbarPins.slots(width, compact, viewOnly))
+    val inlineSet = inline.toSet()
+    val dot = splitOpen || notesHidden || tasksOpen || relatedOpen || marksOpen || (RightAction.NIGHT !in inlineSet && night)
     Box {
         FloatingBar(dock = true) {
             BarLine(vertical = false, dock = true) {
-                if (buttons) {
-                    if (onFocus != null) EditorFocusTrigger(focus ?: FocusTimerUi(), open = focusOpen, onClick = onFocus)
-                    if (record != null) RecordTrigger(record)
-                    // Night mode: the document is shown dark. Also there in view-only (reading at night).
-                    ClusterButton(Sym.DarkMode, if (night) "Night mode is on: tap to turn it off" else "Night mode", on = night) { onNight(!night) }
-                    // View-only: highlighted while on; tapping it again brings the toolbar back.
-                    ClusterButton(Sym.Visibility, if (viewOnly) "View only is on: tap to edit" else "View only", on = viewOnly) { onViewOnly(!viewOnly) }
-                    BarDivider(vertical = false, dock = true)
-                } else {
-                    // What is running stays in sight.
-                    if (record?.live != null) {
-                        RecordTrigger(record)
-                        BarDivider(vertical = false, dock = true)
-                    }
-                    if (focus != null && focus.status != FocusStatus.IDLE && onFocus != null) {
-                        EditorFocusChip(focus, onClick = onFocus)
-                        BarDivider(vertical = false, dock = true)
+                inline.forEach { action ->
+                    key(action) {
+                        when (action) {
+                            RightAction.FOCUS -> if (onFocus != null) EditorFocusTrigger(focus ?: FocusTimerUi(), open = focusOpen, onClick = onFocus)
+                            RightAction.RECORD -> if (record != null) RecordTrigger(record)
+                            RightAction.NIGHT -> ClusterButton(Sym.DarkMode, if (night) "Night mode is on: tap to turn it off" else "Night mode", on = night) { onNight(!night) }
+                            RightAction.VIEW_ONLY -> ClusterButton(Sym.Visibility, if (viewOnly) "View only is on: tap to edit" else "View only", on = viewOnly) { onViewOnly(!viewOnly) }
+                            RightAction.SPLIT -> ClusterButton(Sym.SplitscreenRight, "Side by side", on = splitOpen, onClick = onSplit)
+                            RightAction.HIDE_NOTES -> ClusterButton(Sym.Layers, "Hide my notes", on = notesHidden) { onNotesHidden?.invoke(!notesHidden) }
+                            RightAction.MARKS -> ClusterButton(Sym.InkHighlighter, "Highlights & notes", on = marksOpen) { onMarks?.invoke() }
+                            RightAction.TASKS -> ClusterButton(Sym.Checklist, "Tasks", on = tasksOpen) { onTasks?.invoke() }
+                            RightAction.RELATED -> ClusterButton(Sym.Hub, "Related notes", on = relatedOpen) { onRelated?.invoke() }
+                            RightAction.EXPORT -> ClusterButton(Sym.IosShare, "Export", onClick = onExport)
+                            RightAction.TEMPLATE -> ClusterButton(Sym.Palette, "Page / canvas template", onClick = onPageTemplate)
+                            RightAction.SAVE_TEMPLATE -> ClusterButton(Sym.NoteAdd, "Save page as template") { onSaveCurrentTemplate?.invoke() }
+                        }
                     }
                 }
+                if (inline.isNotEmpty()) BarDivider(vertical = false, dock = true)
                 PanelTrigger(Sym.MoreHoriz, "More options", open = panel, dot = dot) { panel = !panel }
             }
         }
         if (panel) {
-            ClusterPanel(alignEnd = true, width = 264.dp, onDismiss = { panel = false }) {
-                if (!buttons) {
-                    if (onFocus != null) {
+            ClusterPanel(alignEnd = true, width = 264.dp, onDismiss = { panel = false }, extraGap = menuClearance) {
+                if (customizing) {
+                    RightToolbarCustomizer(
+                        pins = pins, inline = inlineSet, required = required, available = available,
+                        onSetPins = onSetPins, onBack = { customizing = false },
+                        onCustomizeTools = { panel = false; onCustomizeTools() },
+                    )
+                } else {
+                    PanelRow(Sym.Tune, "Customize toolbar", "Pin shortcuts or hide tools", chevron = true) { customizing = true }
+                    CardDivider()
+                    if (onFocus != null && RightAction.FOCUS !in inlineSet) {
                         val fSub = if (focus != null && focus.status != FocusStatus.IDLE) {
                             if (focus.status == FocusStatus.FOCUS_DONE || focus.status == FocusStatus.BREAK_OVER) focusChipLabel(focus)
                             else "${formatFocusClock(focus.remainingSeconds)} left · ${focus.phase.label}"
@@ -333,28 +378,92 @@ internal fun RightCluster(
                         }
                         PanelRow(Sym.Timer, "Focus timer", fSub, chevron = true) { panel = false; onFocus() }
                     }
-                    if (record != null) {
+                    if (record != null && RightAction.RECORD !in inlineSet) {
                         PanelRow(Sym.Mic, "Audio recording", if (record.live != null) "Recording now" else "Linked to your writing", chevron = true) { panel = false; record.onClick() }
                     }
-                    PanelSwitchRow(Sym.DarkMode, "Night mode", "Dark paper & ink", night, onNight)
-                    PanelSwitchRow(Sym.Visibility, "View only", "Lock edits & tools", viewOnly, onViewOnly)
-                    CardDivider()
-                }
-                PanelSwitchRow(Sym.SplitscreenRight, "Side by side", "Notes or a notebook", splitOpen) { panel = false; onSplit() }
-                if (onNotesHidden != null) PanelSwitchRow(Sym.Layers, "Hide my notes", "Show only the PDF", notesHidden) { panel = false; onNotesHidden(it) }
-                CardDivider()
-                if (onMarks != null) PanelRow(Sym.InkHighlighter, "Highlights & notes", "With bookmarks, in one list", chevron = true, dot = marksOpen) { panel = false; onMarks() }
-                if (onTasks != null) PanelRow(Sym.Checklist, "Tasks", "To-dos of this notebook", chevron = true, dot = tasksOpen) { panel = false; onTasks() }
-                if (onRelated != null) PanelRow(Sym.Hub, "Related notes", "Links & shared terms", chevron = true, dot = relatedOpen) { panel = false; onRelated() }
-                // The page actions change the notebook, so view-only has none.
-                if (!viewOnly) {
-                    PanelRow(Sym.IosShare, "Export", "PDF or pictures", chevron = true) { panel = false; onExport() }
-                    CardDivider()
-                    pageActions { panel = false }
+                    if (RightAction.NIGHT !in inlineSet) PanelSwitchRow(Sym.DarkMode, "Night mode", "Dark paper & ink", night, onNight)
+                    if (RightAction.VIEW_ONLY !in inlineSet) PanelSwitchRow(Sym.Visibility, "View only", "Lock edits & tools", viewOnly, onViewOnly)
+                    if (RightAction.SPLIT !in inlineSet) PanelSwitchRow(Sym.SplitscreenRight, "Side by side", "Notes or a notebook", splitOpen) { panel = false; onSplit() }
+                    if (onNotesHidden != null && RightAction.HIDE_NOTES !in inlineSet) PanelSwitchRow(Sym.Layers, "Hide my notes", "Show only the PDF", notesHidden) { panel = false; onNotesHidden(it) }
+                    if (onMarks != null && RightAction.MARKS !in inlineSet) PanelRow(Sym.InkHighlighter, "Highlights & notes", "With bookmarks, in one list", chevron = true, dot = marksOpen) { panel = false; onMarks() }
+                    if (onTasks != null && RightAction.TASKS !in inlineSet) PanelRow(Sym.Checklist, "Tasks", "To-dos of this notebook", chevron = true, dot = tasksOpen) { panel = false; onTasks() }
+                    if (onRelated != null && RightAction.RELATED !in inlineSet) PanelRow(Sym.Hub, "Related notes", "Links & shared terms", chevron = true, dot = relatedOpen) { panel = false; onRelated() }
+                    // The page actions change the notebook, so view-only has none.
+                    if (!viewOnly) {
+                        if (RightAction.EXPORT !in inlineSet) PanelRow(Sym.IosShare, "Export", "PDF or pictures", chevron = true) { panel = false; onExport() }
+                        CardDivider()
+                        pageActions({ panel = false }, inlineSet)
+                    }
                 }
             }
         }
     }
+}
+
+private fun RightAction.symbol(): String = when (this) {
+    RightAction.FOCUS -> Sym.Timer
+    RightAction.RECORD -> Sym.Mic
+    RightAction.NIGHT -> Sym.DarkMode
+    RightAction.VIEW_ONLY -> Sym.Visibility
+    RightAction.SPLIT -> Sym.SplitscreenRight
+    RightAction.HIDE_NOTES -> Sym.Layers
+    RightAction.MARKS -> Sym.InkHighlighter
+    RightAction.TASKS -> Sym.Checklist
+    RightAction.RELATED -> Sym.Hub
+    RightAction.EXPORT -> Sym.IosShare
+    RightAction.TEMPLATE -> Sym.Palette
+    RightAction.SAVE_TEMPLATE -> Sym.NoteAdd
+}
+
+/** More options' own customize view, always able to recover hidden shortcuts. */
+@Composable
+private fun RightToolbarCustomizer(
+    pins: List<RightAction>, inline: Set<RightAction>, required: Set<RightAction>, available: Set<RightAction>,
+    onSetPins: (List<RightAction>?) -> Unit, onBack: () -> Unit, onCustomizeTools: () -> Unit,
+) {
+    val c = Oi.colors
+    PanelRow(Sym.ArrowBack, "More options", "Back to actions", chevron = false, onClick = onBack)
+    Text(
+        "Pin your shortcuts to the right toolbar. Tap ↑ to give a pin priority. Extra pins stay in More options on smaller screens.",
+        style = PanelSub, color = c.textMuted, modifier = Modifier.padding(horizontal = 6.dp),
+    )
+    PanelRow(Sym.Tune, "Main toolbar", "Hide and reorder drawing tools", chevron = true, onClick = onCustomizeTools)
+    CardDivider()
+    (pins + RightAction.entries).distinct().forEach { action ->
+        key(action) {
+            val pinned = action in pins
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(c.field).padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                SymIcon(action.symbol(), size = 17.dp, tint = c.textMuted)
+                Column(Modifier.weight(1f)) {
+                    Text(action.label, style = TileTitle, color = c.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        when {
+                            action in required -> "Shown while active"
+                            action !in available -> if (pinned) "Pinned when available" else "When available"
+                            action in inline -> "On toolbar"
+                            pinned -> "Pinned · overflow"
+                            else -> "In More options"
+                        }, style = PanelSub, color = c.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (pinned) OiIconButton(
+                    Sym.ArrowUpward, "Move ${action.label} up", { onSetPins(RightToolbarPins.move(pins, action, -1)) },
+                    size = 32.dp, iconSize = 17.dp, background = c.card, enabled = pins.indexOf(action) > 0,
+                )
+                OiIconButton(
+                    if (pinned) Sym.Check else Sym.Add,
+                    if (pinned) "Unpin ${action.label}" else "Pin ${action.label} to top",
+                    { onSetPins(RightToolbarPins.toggle(pins, action)) },
+                    size = 36.dp, iconSize = 19.dp, background = if (pinned) c.primarySoft else c.card, tint = if (pinned) c.onPrimarySoft else c.text,
+                )
+            }
+        }
+    }
+    PanelRow(Sym.RestartAlt, "Reset shortcuts", "Restore default layout", chevron = false) { onSetPins(null) }
 }
 
 /** A cluster's panel button: `primarySoft` with a `primary` ring while its panel is open; a dot when something in it is on. */
@@ -377,17 +486,27 @@ private fun PanelTrigger(sym: String, label: String, open: Boolean, dot: Boolean
 
 /** A cluster's panel: a 2.0 card just below the cluster, lined up with its outer edge. */
 @Composable
-internal fun ClusterPanel(alignEnd: Boolean, width: Dp, onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+internal fun ClusterPanel(
+    alignEnd: Boolean, width: Dp, onDismiss: () -> Unit, extraGap: Dp = 0.dp,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     val density = LocalDensity.current
     val room = 24.dp
-    val provider = remember(alignEnd, density) {
-        BelowCluster(alignEnd, gap = with(density) { 8.dp.roundToPx() }, pad = with(density) { room.roundToPx() })
+    val gap = 8.dp + extraGap
+    val provider = remember(alignEnd, density, gap) {
+        BelowCluster(alignEnd, gap = with(density) { gap.roundToPx() }, pad = with(density) { room.roundToPx() })
     }
+    // When pushed below the secondary bar, leave the remaining panel scrollable rather than clipped.
+    val extraHeightLimit = if (extraGap > 0.dp) {
+        val maxHeight = (LocalConfiguration.current.screenHeightDp.dp - 6.dp - 52.dp - gap - room * 2 - 12.dp)
+            .coerceAtLeast(96.dp)
+        Modifier.heightIn(max = maxHeight)
+    } else Modifier
     val c = Oi.colors
     val shape = RoundedCornerShape(24.dp)
     Popup(popupPositionProvider = provider, onDismissRequest = onDismiss, properties = PopupProperties(focusable = true)) {
         Column(
-            Modifier.padding(room).width(width)
+            Modifier.padding(room).width(width).then(extraHeightLimit)
                 .shadow(18.dp, shape, ambientColor = Color.Black, spotColor = Color.Black)
                 .clip(shape).background(c.card).border(1.dp, c.outline, shape)
                 .verticalScroll(rememberScrollState())
@@ -398,7 +517,7 @@ internal fun ClusterPanel(alignEnd: Boolean, width: Dp, onDismiss: () -> Unit, c
     }
 }
 
-private class BelowCluster(val alignEnd: Boolean, val gap: Int, val pad: Int) : PopupPositionProvider {
+internal class BelowCluster(val alignEnd: Boolean, val gap: Int, val pad: Int) : PopupPositionProvider {
     override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize, layoutDirection: LayoutDirection, popupContentSize: IntSize): IntOffset {
         val w = popupContentSize.width - 2 * pad
         val x = if (alignEnd) anchorBounds.right - w else anchorBounds.left
@@ -445,7 +564,7 @@ private fun LeftClusterPanel(
         add { m -> PanelTile(m, Sym.Search, "Search", "Find in note", onSearch) }
         add { m -> PanelTile(m, Sym.AutoAwesome, "Summarize", "AI summary", onSummarize) }
         if (onPages != null) add { m ->
-            Box(m) {
+            Box(m.editorNotebookPickerHover(enabled = !picking) { picking = true }) {
                 PanelTile(Modifier.fillMaxWidth(), Sym.MenuBook, "Notes", "Switch note") { picking = true }
                 NotePickerMenu(notebookId, expanded = picking, onDismiss = { picking = false }, onPick = onOpenNotebook)
             }
@@ -459,7 +578,7 @@ private fun LeftClusterPanel(
     }
     if (onPages == null) {
         // Canvas (no Pages): Search + Summarize side by side, Notes as a full row under them.
-        Box {
+        Box(Modifier.editorNotebookPickerHover(enabled = !picking) { picking = true }) {
             PanelRow(Sym.MenuBook, "Notes", "Switch note", chevron = true) { picking = true }
             NotePickerMenu(notebookId, expanded = picking, onDismiss = { picking = false }, onPick = onOpenNotebook)
         }
@@ -531,6 +650,8 @@ private fun PanelSwitchRow(sym: String, title: String, sub: String, on: Boolean,
 /** State and actions the toolbar needs. Grouped so the call site stays readable. */
 internal class ToolbarState(
     val tool: Tool, val onTool: (Tool) -> Unit,
+    /** Optional safe tool selection after a stylus dwell. */
+    val onHoverTool: ((Tool) -> Unit)? = null,
     /** The pen's button (or eraser end) is erasing right now: the eraser lights up, the tool stays picked. */
     val penErasing: Boolean,
     val color: Color, val onColor: (Color) -> Unit,
@@ -610,10 +731,56 @@ internal fun Toolbar(
     /** Arrow icons ([Sym]) for the settings bar: shown while it's closed / open (they point where it opens). */
     arrowClosed: String,
     arrowOpen: String,
+    hiddenTools: List<ToolId> = emptyList(),
+    onToolHidden: (ToolId, Boolean) -> Unit = { _, _ -> },
 ) = with(state) {
     val c = Oi.colors
+    var restoreOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(hiddenTools) { if (hiddenTools.isEmpty()) restoreOpen = false }
+    // These two controls stay at the dock's edge, even when the drawing tools must scroll.
+    val end: @Composable () -> Unit = {
+        val controls: @Composable () -> Unit = {
+            if (hiddenTools.isNotEmpty()) Box {
+                BarButton(onClick = { restoreOpen = !restoreOpen }, name = "Restore hidden tools (${hiddenTools.size})") {
+                    SymIcon(if (vertical) Sym.ExpandMore else Sym.ChevronRight, size = 22.dp, tint = c.primary, contentDescription = "Restore hidden tools")
+                }
+                if (restoreOpen) ToolSettingsPopup("Restore hidden tools", Sym.MoreHoriz, vertical, onDismiss = { restoreOpen = false }) {
+                    Text("Tap a tool to put it back in the toolbar.", style = PanelSub, color = c.textMuted)
+                    hiddenTools.forEach { id ->
+                        key(id) {
+                            Row(
+                                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(c.field)
+                                    .clickable { onToolHidden(id, false) }.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                ToolGlyph(id, c.textMuted)
+                                Text(id.label, style = TileTitle, color = c.text, modifier = Modifier.weight(1f))
+                                SymIcon(Sym.Add, size = 20.dp, tint = c.primary, contentDescription = "Restore ${id.label}")
+                            }
+                        }
+                    }
+                }
+            }
+            // The current tool's settings live in a second bar, opened with this arrow.
+            BarButton(onClick = onToggleOptions, name = if (optionsOpen) "Hide tool settings" else "Show tool settings") {
+                Box(
+                    Modifier.size(32.dp).clip(CircleShape).background(if (optionsOpen) c.primarySoft else Color.Transparent),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    SymIcon(
+                        if (optionsOpen) arrowOpen else arrowClosed, size = 20.dp,
+                        tint = if (optionsOpen) c.onPrimarySoft else c.textMuted,
+                        contentDescription = if (optionsOpen) "Hide tool settings" else "Show tool settings",
+                    )
+                }
+            }
+        }
+        if (vertical) Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) { controls() }
+        else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) { controls() }
+    }
     FloatingBar(dock = true) {
-        BarLine(vertical, dock = true) {
+        BarLine(vertical, dock = true, end = end) {
             BarButton(onClick = onUndo, enabled = canUndo, name = "Undo") {
                 SymIcon(Sym.Undo, size = 20.dp, tint = if (canUndo) c.textMuted else c.textFaint, contentDescription = "Undo")
             }
@@ -623,13 +790,14 @@ internal fun Toolbar(
             BarDivider(vertical, dock = true)
 
             // Tools in the user's order (Settings → Toolbar), hidden ones left out.
-            for (id in tools) {
+            for (id in tools) key(id) {
                 val mode = id.canvasTool()
+                val hide: (() -> Unit)? = if (tools.size > 1) ({ onToolHidden(id, true) }) else null
                 when (id) {
                     ToolId.CLIPBOARD -> {
                         var open by remember { mutableStateOf(false) }
                         Box {
-                            ToolButton(id.label, selected = open, onClick = { open = !open }) { outline -> ToolGlyph(id, outline) }
+                            ToolButton(id.label, selected = open, onClick = { open = !open }, onLongClick = hide) { outline -> ToolGlyph(id, outline) }
                             if (open) {
                                 ToolSettingsPopup("Clipboard", Sym.ContentPaste, vertical, onDismiss = { open = false }) {
                                     ClipboardCardContent(
@@ -644,7 +812,7 @@ internal fun Toolbar(
                     ToolId.IMAGE -> {
                         var open by remember { mutableStateOf(false) }
                         Box {
-                            ToolButton(id.label, selected = open, onClick = { open = !open }) { outline -> ToolGlyph(id, outline) }
+                            ToolButton(id.label, selected = open, onClick = { open = !open }, onLongClick = hide) { outline -> ToolGlyph(id, outline) }
                             if (open) {
                                 ToolSettingsPopup("Insert image", Sym.AddPhotoAlternate, vertical, onDismiss = { open = false }) {
                                     ImageCardContent(
@@ -660,32 +828,20 @@ internal fun Toolbar(
                     ToolId.RULER -> ToolButton(id.label, selected = ruler.on, onClick = {
                         onRuler(ruler.copy(on = !ruler.on))
                         if (!ruler.on) onRulerBar(true)
-                    }) { outline -> ToolGlyph(id, outline) }
+                    }, onLongClick = hide) { outline -> ToolGlyph(id, outline) }
                     else -> {
                         val eraser = ToolId.ERASER in tools
                         val current = mode != null && tool == mode
                         // With the eraser hidden from the toolbar, the current tool's button shows it.
                         val selected = if (penErasing && eraser) id == ToolId.ERASER else current
-                        ToolButton(id.label, selected, onClick = { if (mode != null) onTool(mode) }) { outline ->
+                        ToolButton(id.label, selected, onClick = { if (mode != null) onTool(mode) }, onLongClick = hide,
+                            hoverModifier = Modifier.selectToolOnStylusHover(id, onHoverTool)) { outline ->
                             ToolGlyph(if (penErasing && !eraser && current) ToolId.ERASER else id, outline)
                         }
                     }
                 }
             }
             BarDivider(vertical, dock = true)
-            // The current tool's settings live in a second bar, opened with this arrow.
-            BarButton(onClick = onToggleOptions, name = if (optionsOpen) "Hide tool settings" else "Show tool settings") {
-                Box(
-                    Modifier.size(32.dp).clip(CircleShape).background(if (optionsOpen) c.primarySoft else Color.Transparent),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    SymIcon(
-                        if (optionsOpen) arrowOpen else arrowClosed, size = 20.dp,
-                        tint = if (optionsOpen) c.onPrimarySoft else c.textMuted,
-                        contentDescription = if (optionsOpen) "Hide tool settings" else "Show tool settings",
-                    )
-                }
-            }
         }
     }
 }
@@ -712,13 +868,15 @@ private fun ToolbarState.ToolGlyph(id: ToolId, outline: Color) {
 
 /** A tool in the dock: 40 dp, `primarySoft` with a `primary` ring when selected. */
 @Composable
-private fun ToolButton(label: String, selected: Boolean, onClick: () -> Unit, icon: @Composable (Color) -> Unit) {
+private fun ToolButton(label: String, selected: Boolean, onClick: () -> Unit, onLongClick: (() -> Unit)? = null, hoverModifier: Modifier = Modifier, icon: @Composable (Color) -> Unit) {
     val c = Oi.colors
     val glow by animateFloatAsState(if (selected) 1f else 0f, tween(140), label = "tool")
     BarButton(
         onClick = onClick,
         name = label,
-        modifier = Modifier
+        onLongClick = onLongClick,
+        onLongClickLabel = "Hide $label",
+        modifier = hoverModifier
             .then(if (glow > 0f) Modifier.background(c.primarySoft.copy(alpha = glow), CircleShape).border(1.dp, c.primary.copy(alpha = glow), CircleShape) else Modifier)
             .semantics { contentDescription = label },
     ) {
@@ -1122,7 +1280,7 @@ internal enum class PageConfirm { CLEAR, DELETE }
  * the number of the page they act on. [onConfirm] asks first ([PageConfirmDialog]).
  */
 @Composable
-internal fun PageActions(surface: InkSurfaceView, viewportTick: Int, close: () -> Unit, onTemplate: () -> Unit, onSaveTemplate: (pageId: String) -> Unit, onConfirm: (PageConfirm) -> Unit) {
+internal fun PageActions(surface: InkSurfaceView, viewportTick: Int, close: () -> Unit, onTemplate: () -> Unit, onSaveTemplate: (pageId: String) -> Unit, onConfirm: (PageConfirm) -> Unit, inline: Set<RightAction> = emptySet()) {
     val c = Oi.colors
     val paged = surface as? PagedCanvasView
     val pages = paged?.pageCount() ?: 0
@@ -1130,8 +1288,8 @@ internal fun PageActions(surface: InkSurfaceView, viewportTick: Int, close: () -
         if (paged != null) "PAGE ${viewportTick.let { paged.currentPageIndex() + 1 }} OF $pages" else "CANVAS",
         style = OiType.Caps, color = c.textFaint, modifier = Modifier.padding(start = 4.dp),
     )
-    PanelRow(Sym.Palette, if (paged != null) "Page template" else "Canvas template", if (paged != null) "Size, paper colour, lines" else "Paper colour, lines", chevron = true) { close(); onTemplate() }
-    if (paged != null) PanelRow(Sym.NoteAdd, "Save page as template", "Reuse it for other pages", chevron = false) { close(); paged.currentPageId()?.let(onSaveTemplate) }
+    if (RightAction.TEMPLATE !in inline) PanelRow(Sym.Palette, if (paged != null) "Page template" else "Canvas template", if (paged != null) "Size, paper colour, lines" else "Paper colour, lines", chevron = true) { close(); onTemplate() }
+    if (paged != null && RightAction.SAVE_TEMPLATE !in inline) PanelRow(Sym.NoteAdd, "Save page as template", "Reuse it for other pages", chevron = false) { close(); paged.currentPageId()?.let(onSaveTemplate) }
     val (open, folded) = remember { surface.stickyCounts() }
     if (open > 0) PanelRow(Sym.StickyNote2, "Fold all sticky notes", "Into small markers", chevron = false) { close(); surface.foldAllStickies(true) }
     if (folded > 0) PanelRow(Sym.StickyNote2, "Open all sticky notes", if (folded == 1) "1 is folded" else "$folded are folded", chevron = false) { close(); surface.foldAllStickies(false) }

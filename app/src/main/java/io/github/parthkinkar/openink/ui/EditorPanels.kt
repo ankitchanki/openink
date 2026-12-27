@@ -831,7 +831,9 @@ fun NotePickerMenu(currentId: String, expanded: Boolean, onDismiss: () -> Unit, 
     val sameFolder = library.notebooksIn(current?.folderId).filter { it.id != currentId && it !in recent }
     val folderName = current?.folderId?.let { library.folder(it)?.name } ?: "Library"
 
-    OiMenu(expanded = expanded, onDismiss = onDismiss, width = 300.dp) {
+    val hover = LocalEditorNotebookHover.current
+    val dismiss = { hover?.clear(); onDismiss() }
+    OiMenu(expanded = expanded, onDismiss = dismiss, width = 300.dp) {
         if (recent.isEmpty() && sameFolder.isEmpty()) {
             Text(
                 "No other notebooks yet",
@@ -841,19 +843,19 @@ fun NotePickerMenu(currentId: String, expanded: Boolean, onDismiss: () -> Unit, 
         }
         if (recent.isNotEmpty()) {
             OiMenuLabel("Recent")
-            recent.forEach { nb -> NoteRow(nb, folder = nb.folderId?.let { library.folder(it)?.name }) { onDismiss(); onPick(nb.id) } }
+            recent.forEach { nb -> NoteRow(nb, folder = nb.folderId?.let { library.folder(it)?.name }, previewEnabled = expanded) { dismiss(); onPick(nb.id) } }
         }
         if (sameFolder.isNotEmpty()) {
             if (recent.isNotEmpty()) OiMenuDivider()
             OiMenuLabel("In $folderName")
-            sameFolder.forEach { nb -> NoteRow(nb, folder = null) { onDismiss(); onPick(nb.id) } }
+            sameFolder.forEach { nb -> NoteRow(nb, folder = null, previewEnabled = expanded) { dismiss(); onPick(nb.id) } }
         }
     }
 }
 
 /** One notebook in the picker: thumbnail on paper, title, "Folder · 12 pages" or a Canvas badge. */
 @Composable
-private fun NoteRow(notebook: NotebookMeta, folder: String?, onClick: () -> Unit) {
+private fun NoteRow(notebook: NotebookMeta, folder: String?, previewEnabled: Boolean, onClick: () -> Unit) {
     val app = LocalContext.current.applicationContext as OpeninkApp
     val c = Oi.colors
     val thumbnail by produceState<ImageBitmap?>(null, notebook.id, notebook.modifiedAt) {
@@ -865,7 +867,8 @@ private fun NoteRow(notebook: NotebookMeta, folder: String?, onClick: () -> Unit
     }
     val pages = notebookPageCount(notebook)
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick).padding(horizontal = 10.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().editorNotebookHoverPreview(notebook, previewEnabled)
+            .clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick).padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {

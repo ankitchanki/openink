@@ -57,7 +57,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 
 /** How long the pen rests over a card before its preview shows; the same as for button names. */
-private const val PREVIEW_DELAY_MS = 500L
+internal const val PREVIEW_DELAY_MS = 500L
 
 private class PreviewRequest(
     val owner: Any,
@@ -186,34 +186,46 @@ private val notebookPreviewThread = Dispatchers.Default.limitedParallelism(1)
 @Composable
 internal fun Modifier.notebookStylusPreview(notebook: NotebookMeta, enabled: Boolean = true): Modifier {
     val app = LocalContext.current.applicationContext as OpeninkApp
-    return stylusPreview(notebook.title, enabled) {
-        val store = app.notebookStore
-        renderPreviewOffDisk<ImageBitmap>(DiskDispatcher, notebookPreviewThread) read@{
-            if (notebook.kind == NotebookKind.CANVAS) {
-                // Infinite canvases already have a bounded overview, not a fixed first page.
-                val thumbnail = store.thumbnailFile(notebook.id)
-                val render = { BitmapFactory.decodeFile(thumbnail.path)?.asImageBitmap() }
-                render
-            } else {
-                val page = store.readInfo(notebook.id).pages.firstOrNull() ?: return@read null
-                val assets = store.assetsDir(notebook.id)
-                val width = hoverPreviewWidth(page.style.width, page.style.height)
-                if (width == 0) return@read null
-                val strokes = store.readStrokes(notebook.id, page.id)
-                val elements = store.readPageElements(notebook.id, page.id)
-                val render = {
-                    PagePainter.renderThumbnail(
-                        page.style,
-                        strokes,
-                        elements,
-                        AssetCache(assets).blocking,
-                        Brushes.createOffscreenRenderer(),
-                        width,
-                        page.pdf?.let { assets to it },
-                    ).asImageBitmap()
-                }
-                render
+    return stylusPreview(notebook.title, enabled) { renderNotebookHoverPreview(app, notebook) }
+}
+
+/** Shared, bounded raster path for the small library hover and large read-only editor preview. */
+internal suspend fun renderNotebookHoverPreview(
+    app: OpeninkApp,
+    notebook: NotebookMeta,
+    large: Boolean = false,
+): ImageBitmap? {
+    val store = app.notebookStore
+    return renderPreviewOffDisk<ImageBitmap>(DiskDispatcher, notebookPreviewThread) read@{
+        if (notebook.kind == NotebookKind.CANVAS) {
+            // Infinite canvases already have a bounded overview, not a fixed first page.
+            val thumbnail = store.thumbnailFile(notebook.id)
+            val render = { BitmapFactory.decodeFile(thumbnail.path)?.asImageBitmap() }
+            render
+        } else {
+            val pages = store.readInfo(notebook.id).pages
+            // A recent notebook's large view should show where it was last left on this tablet.
+            // The ordinary library hover retains its existing first-page behavior.
+            val recentPage = if (large) app.viewStates.get(notebook.id)?.regionKey else null
+            val page = pages.firstOrNull { it.id == recentPage } ?: pages.firstOrNull() ?: return@read null
+            val assets = store.assetsDir(notebook.id)
+            val width = if (large) editorHoverPreviewWidth(page.style.width, page.style.height)
+                else hoverPreviewWidth(page.style.width, page.style.height)
+            if (width == 0) return@read null
+            val strokes = store.readStrokes(notebook.id, page.id)
+            val elements = store.readPageElements(notebook.id, page.id)
+            val render = {
+                PagePainter.renderThumbnail(
+                    page.style,
+                    strokes,
+                    elements,
+                    AssetCache(assets).blocking,
+                    Brushes.createOffscreenRenderer(),
+                    width,
+                    page.pdf?.let { assets to it },
+                ).asImageBitmap()
             }
+            render
         }
     }
 }

@@ -75,7 +75,39 @@ class PagedCanvasView(context: Context) : InkSurfaceView(context) {
 
     fun pageList(): List<Page> = pages.map { it.page }
 
+    /** Highlighted pages, without copying all the ink snapshots needed by the marks panel. */
+    fun highlightedPageIds(): Set<String> = pages.mapNotNullTo(mutableSetOf()) { state ->
+        state.page.id.takeIf { state.strokes.any(InkOrder::isHighlighter) }
+    }
+
     fun pageIdAt(index: Int): String? = pages.getOrNull(index)?.page?.id
+
+    /** A bookmark attached to a visible page's own top-right corner, not the page content. */
+    internal data class BookmarkRibbon(val pageId: String, val pageNumber: Int, val bookmarked: Boolean,
+                                       val position: PageRibbonPlacement.Position)
+
+    internal fun visibleBookmarkRibbons(sizePx: Float, insetPx: Float): List<BookmarkRibbon> {
+        if (pages.isEmpty() || width <= 0 || height <= 0) return emptyList()
+        val slide = contentSlide
+        val first = pageIndexAt(toDocY(slide))
+        val last = pageIndexAt(toDocY(height + slide))
+        return (first..last).mapNotNull { i ->
+            val page = pages[i].page
+            val left = screenX(lefts[i])
+            val top = screenY(tops[i]) - slide
+            val right = screenX(lefts[i] + page.style.width)
+            val bottom = screenY(tops[i] + page.style.height) - slide
+            PageRibbonPlacement.atTopRight(left, top, right, bottom, width.toFloat(), height.toFloat(), sizePx, insetPx)?.let {
+                BookmarkRibbon(page.id, i + 1, page.bookmarked, it)
+            }
+        }
+    }
+
+    /** Resolve the stable page ID on tap, in case pages have moved since layout. */
+    internal fun togglePageBookmark(pageId: String) {
+        val index = pages.indexOfFirst { it.page.id == pageId }
+        if (index >= 0) setBookmarked(index, !pages[index].page.bookmarked)
+    }
 
     // ---- Side notes ----------------------------------------------------------------------------
     // Pages that belong to the pages of another notebook. A page without notes yet gets a draft: a
@@ -694,6 +726,18 @@ class PagedCanvasView(context: Context) : InkSurfaceView(context) {
     override fun regionForNewStroke(docX: Float, docY: Float) =
         if (pages.isEmpty()) null else access(pageIndexAt(docY))
 
+    override fun startsInGutter(docX: Float, docY: Float, tolerance: Float): Boolean {
+        if (pages.isEmpty()) return false
+        // Check every page whose vertical span could be within the tolerance. Adjacent pages
+        // may have different widths, so looking only at the widest page would be wrong.
+        val first = pageIndexAt(docY - tolerance)
+        val last = pageIndexAt(docY + tolerance)
+        return (first..last).none { i ->
+            val style = pages[i].page.style
+            GutterScroll.nearPage(docX, docY, lefts[i], tops[i], style.width, style.height, tolerance)
+        }
+    }
+
     override fun regionsIn(left: Float, top: Float, right: Float, bottom: Float): List<RegionAccess> {
         if (pages.isEmpty()) return emptyList()
         return (pageIndexAt(top)..pageIndexAt(bottom)).mapNotNull(::access)
@@ -761,6 +805,8 @@ class PagedCanvasView(context: Context) : InkSurfaceView(context) {
     // ---- Pull up at the end to add a page ------------------------------------------------------
 
     override fun canPull() = !viewOnly && pages.isNotEmpty()
+
+    override fun canGutterPull() = canPull() && !hasPdf()
 
     /** Pull distance (screen px) that adds a page when released. */
     private val pullToAdd get() = 120 * density

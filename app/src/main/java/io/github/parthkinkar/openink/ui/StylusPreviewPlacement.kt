@@ -19,8 +19,15 @@ internal fun previewPlacement(w: Float, h: Float, penX: Float, penY: Float): Sty
 }
 
 /** Limit allocations even for abnormally tall or wide imported PDF pages. */
-internal fun hoverPreviewWidth(width: Float, height: Float): Int {
+internal fun hoverPreviewWidth(width: Float, height: Float): Int =
+    boundedPreviewWidth(width, height, 1000, 1400)
+
+/** Sharper large editor preview; still at most one 1600 × 2000 pixel bitmap. */
+internal fun editorHoverPreviewWidth(width: Float, height: Float): Int =
+    boundedPreviewWidth(width, height, 1600, 2000)
+
+private fun boundedPreviewWidth(width: Float, height: Float, maxWidth: Int, maxHeight: Int): Int {
     if (!width.isFinite() || !height.isFinite() || width <= 0 || height <= 0) return 0
     // If even a 1px-wide preview exceeds the height cap, don't attempt to allocate it.
-    return min(1000.0, 1400.0 * width.toDouble() / height.toDouble()).toInt()
+    return min(maxWidth.toDouble(), maxHeight.toDouble() * width.toDouble() / height.toDouble()).toInt()
 }

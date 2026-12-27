@@ -60,6 +60,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -474,6 +475,7 @@ fun EditorScreen(
     /** The page being saved as a template of the user's own. */
     var templatePageId by remember { mutableStateOf<String?>(null) }
     var showPageManager by remember { mutableStateOf(false) }
+    var showPagesSidebar by remember(notebookId) { mutableStateOf(false) }
     // Cropping a picture: the canvas shows the crop frame, the editor its buttons.
     var cropping by remember { mutableStateOf(false) }
     var zoomLocked by remember(notebookId) { mutableStateOf(false) }
@@ -656,7 +658,18 @@ fun EditorScreen(
         surface.editingElementId = e.id
     }
 
+    var stickyDelete by remember(notebookId) { mutableStateOf<Pair<String, StickyElement>?>(null) }
+    stickyDelete?.let { (key, note) ->
+        ConfirmDialog(
+            title = "Delete sticky note?",
+            message = "This removes the note from this page. You can undo it.",
+            confirmLabel = "Delete",
+            onConfirm = { surface.deleteSticky(key, note); stickyDelete = null },
+            onDismiss = { stickyDelete = null },
+        )
+    }
     SideEffect {
+        surface.onStickyDeleteRequested = { key, note -> stickyDelete = key to note }
         surface.onStickyBox = { left, top, w, h, existing, key ->
             val current = stickyEditing
             if (current == null || existing?.id != current.element.id) { // tapping the note being typed in: keep typing
@@ -1082,7 +1095,7 @@ fun EditorScreen(
 
     // Where the floating bars are, so pages are laid out next to them, not under them.
     val position = settings.toolbarPosition
-    val chrome = when {
+    val toolbarChrome = when {
         viewOnly -> ChromeDp(top = BarSpan)
         position == ToolbarPosition.TOP -> ChromeDp(top = BarSpan)
         position == ToolbarPosition.BOTTOM -> ChromeDp(top = BarSpan, bottom = BarSpan)
@@ -1092,6 +1105,19 @@ fun EditorScreen(
         // Only the bars along the screen edges this pane touches.
         ChromeDp(c.left.takeIf { area.atLeft } ?: 0.dp, c.top.takeIf { area.atTop } ?: 0.dp, c.right.takeIf { area.atRight } ?: 0.dp, c.bottom.takeIf { area.atBottom } ?: 0.dp)
     }
+    // Keep the page beside the narrow sidebar, not underneath it. Its edge is user-selectable.
+    val pagesOnRight = settings.pagesSidebarRight
+    val verticalOptions = if (optionsOpen && !viewOnly) BarSpan else 0.dp
+    val sidebarStart = toolbarChrome.left + if (toolbarChrome.left > 0.dp) verticalOptions else 0.dp
+    val sidebarEnd = toolbarChrome.right + if (toolbarChrome.right > 0.dp) verticalOptions else 0.dp
+    val paneWidth = with(density) { area.rect.width.toDp() }
+    val sidebarWidth = compactPagesWidth(paneWidth.value, (sidebarStart + sidebarEnd).value).dp
+    val canShowPagesSidebar = sidebarWidth >= MinPagesSidebarWidth.dp
+    val pagesSidebarVisible = showPagesSidebar && canShowPagesSidebar && loaded && active && surface is PagedCanvasView &&
+        !showPageManager && !tasksPanel && !relatedPanel && !marksPanel && aiPanel == null && !searching
+    val chrome = if (!pagesSidebarVisible) toolbarChrome
+        else if (pagesOnRight) toolbarChrome.copy(right = sidebarEnd + sidebarWidth + 12.dp)
+        else toolbarChrome.copy(left = sidebarStart + sidebarWidth + 12.dp)
     LaunchedEffect(surface, chrome) {
         with(density) { surface.setChromeInsets(chrome.left.toPx(), chrome.top.toPx(), chrome.right.toPx(), chrome.bottom.toPx()) }
     }
@@ -1278,6 +1304,11 @@ fun EditorScreen(
         .let { now -> favouritePens.firstOrNull { now == it.copy(colorArgb = Color(it.colorArgb).inPalette(light, dark, palette).toArgb()) } ?: now }
     val toolbarState = ToolbarState(
         tool = tool, onTool = { tool = it }, penErasing = penErasing,
+        onHoverTool = if (settings.hoverToolSelection) ({ hovered ->
+            tool = hovered
+            optionsOpen = true
+            rulerBar = false
+        }) else null,
         color = color, onColor = { colors = colors + (colorKind to it) }, palette = palette, paletteId = paletteId,
         widths = widths, onWidths = { kind, p -> widths = widths + (kind to p) },
         penType = penType, onPenType = { penType = it }, penColor = { colors.getValue(it.kind) },
@@ -1360,7 +1391,10 @@ fun EditorScreen(
     pageConfirm?.let { PageConfirmDialog(surface, it) { pageConfirm = null } }
     // Narrow screens (portrait): the clusters fold into a panel button each, so they and the
     // toolbar fit in one row.
-    val compactClusters = LocalConfiguration.current.screenWidthDp < 1100
+    val configuration = LocalConfiguration.current
+    val compactClusters = configuration.screenWidthDp < 1100
+    val portraitToolSettings = configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT &&
+        position == ToolbarPosition.TOP && optionsOpen && !viewOnly
     val rightCluster: @Composable () -> Unit = {
       FocusScope { focus ->
        Box {
@@ -1377,8 +1411,14 @@ fun EditorScreen(
                 app.library.setNightMode(notebookId, it)
             },
             onExport = { showExport = true },
-            pageActions = { close -> PageActions(surface, viewportTick, close, onTemplate = { showTemplateEditor = true }, onSaveTemplate = { commitTyping(); templatePageId = it }, onConfirm = { commitTyping(); pageConfirm = it }) },
+            pageActions = { close, inline -> PageActions(surface, viewportTick, close, onTemplate = { showTemplateEditor = true }, onSaveTemplate = { commitTyping(); templatePageId = it }, onConfirm = { commitTyping(); pageConfirm = it }, inline = inline) },
+            savedPins = settings.rightToolbarPins,
+            onSetPins = app.settings::setRightToolbarPins,
+            onCustomizeTools = onOpenSettings,
+            onPageTemplate = { showTemplateEditor = true },
+            onSaveCurrentTemplate = (surface as? PagedCanvasView)?.let { paged -> { commitTyping(); templatePageId = paged.currentPageId() } },
             compact = compactClusters,
+            menuClearance = if (portraitToolSettings) BarSpan else 0.dp,
             record = RecordButtonUi(recordingNow, recordings.open) { commitTyping(); recordings.open = !recordings.open },
             tasksOpen = tasksPanel,
             onTasks = { commitTyping(); tasksPanel = !tasksPanel; if (tasksPanel) { relatedPanel = false; marksPanel = false; aiPanel = null } },
@@ -1400,12 +1440,29 @@ fun EditorScreen(
        }
       }
     }
+    val notebookHover = remember(notebookId) { EditorNotebookHoverState() }
     val sideCluster: @Composable () -> Unit = {
+      CompositionLocalProvider(LocalEditorNotebookHover provides notebookHover.takeIf { active && settings.hoverPreviews }) {
         SideCluster(
             onBack = onClose,
             viewOnly = viewOnly,
             stylusOnly = stylusOnly, onStylusOnly = { ToolMemory.penSeen = true; stylusOnly = it },
-            onPages = if (surface is PagedCanvasView) ({ showPageManager = true }) else null,
+            onPages = if (surface is PagedCanvasView) ({
+                commitTyping()
+                if (!canShowPagesSidebar) {
+                    showPageManager = true
+                    showPagesSidebar = false
+                } else if (pagesSidebarVisible) {
+                    showPagesSidebar = false
+                } else {
+                    tasksPanel = false
+                    relatedPanel = false
+                    marksPanel = false
+                    aiPanel = null
+                    if (searching) { searching = false; surface.setSearchHighlights(emptyList(), 0, scroll = false) }
+                    showPagesSidebar = true
+                }
+            }) else null,
             onSettings = onOpenSettings,
             onSearch = {
                 commitTyping()
@@ -1422,6 +1479,7 @@ fun EditorScreen(
             compact = compactClusters,
             pagesLabel = (surface as? PagedCanvasView)?.let { p -> viewportTick.let { "${p.currentPageIndex() + 1} / ${p.pageCount()} pages" } },
         )
+      }
     }
 
     // The notebook in use is on top, so its bars can reach over the other one.
@@ -1435,6 +1493,12 @@ fun EditorScreen(
       ) {
         if (!loaded) {
             CircularProgressIndicator(Modifier.align(Alignment.Center))
+        }
+
+        // A page-local ribbon sets the same bookmark as Pages/Highlights & notes.
+        // Like those panels, the ribbon can change bookmarks even in View only.
+        if (loaded && !cropping && surface is PagedCanvasView) {
+            PageBookmarkRibbons(surface, viewportTick, marksTick)
         }
 
         // Actions for the selection, floating next to it.
@@ -1485,6 +1549,33 @@ fun EditorScreen(
         }
         // Side panels start under the clusters (and the settings bar), where those reach over this pane.
         val panelTop = if (!area.atTop) 6.dp else BarSpan + if (position == ToolbarPosition.TOP && optionsOpen && !viewOnly) BarSpan else 6.dp
+        if (pagesSidebarVisible && surface is PagedCanvasView) {
+            BackHandler(enabled = textEditing == null && stickyEditing == null && tableTyping == null && !cropping) {
+                showPagesSidebar = false
+            }
+            // Host fills only this pane, so hover previews can expand beyond the compact column.
+            StylusPreviewHost {
+                PagesSidebar(
+                    canvas = surface,
+                    tick = marksTick,
+                    currentPageId = viewportTick.let { surface.pageIdAt(surface.readingPlace().first) },
+                    onRight = pagesOnRight,
+                    onMoveSide = { app.settings.setPagesSidebarRight(!pagesOnRight) },
+                    onClose = { showPagesSidebar = false },
+                    onOpenPage = { index -> commitTyping(); surface.showPlaceOnPage(index, null) },
+                    onOrganizer = { outline -> surface.outlineShown = outline; showPageManager = true },
+                    showOutlineShortcut = hasPdf,
+                    modifier = Modifier
+                        .align(if (pagesOnRight) Alignment.TopEnd else Alignment.TopStart)
+                        .padding(
+                            top = panelTop, bottom = toolbarChrome.bottom + 6.dp,
+                            start = if (pagesOnRight) 6.dp else sidebarStart + 6.dp,
+                            end = if (pagesOnRight) sidebarEnd + 6.dp else 6.dp,
+                        )
+                        .width(sidebarWidth),
+                )
+            }
+        }
         if (tasksPanel && !searching) {
             EditorTasksPanel(
                 notebookId = notebookId,
@@ -1628,7 +1719,10 @@ fun EditorScreen(
                 else -> Alignment.BottomStart
             }
             // At the top-right it sits below the right-hand cluster.
-            val chipPadding = if (corner == Alignment.TopEnd) Modifier.padding(top = BarSpan + 6.dp, end = 12.dp) else Modifier.padding(12.dp)
+            val chipLeft = if (pagesSidebarVisible && !pagesOnRight) chrome.left else 0.dp
+            val chipRight = if (pagesSidebarVisible && pagesOnRight) chrome.right else 0.dp
+            val chipPadding = if (corner == Alignment.TopEnd) Modifier.padding(top = BarSpan + 6.dp, end = 12.dp + chipRight)
+                else Modifier.padding(start = 12.dp + chipLeft, end = 12.dp + chipRight, top = 12.dp, bottom = 12.dp)
             AnimatedVisibility(
                 visible = chipVisible || chipMenuOpen,
                 enter = fadeIn(),
@@ -1722,7 +1816,7 @@ fun EditorScreen(
                 onDismiss = { NoteJump.dismiss(notebookId) },
                 modifier = Modifier
                     .align(Alignment.BottomStart)
-                    .padding(start = 12.dp, bottom = chrome.bottom + 58.dp),
+                    .padding(start = 12.dp + (if (pagesSidebarVisible && !pagesOnRight) chrome.left else 0.dp), bottom = chrome.bottom + 58.dp),
             )
         }
         // What's beside: which notes, page link, add page, swap, close. Away from the page/zoom chip.
@@ -1817,7 +1911,7 @@ fun EditorScreen(
                     side = sideCluster,
                     toolbar = {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Toolbar(toolbarState, visibleTools, false, Sym.ExpandMore, Sym.ExpandLess)
+                            Toolbar(toolbarState, visibleTools, false, Sym.ExpandMore, Sym.ExpandLess, hiddenTools = settings.toolOrder.filter { it in settings.hiddenTools }, onToolHidden = app.settings::setToolHidden)
                             if (optionsOpen) { Spacer(Modifier.height(6.dp)); ToolOptionsBar(toolbarState, vertical = false) }
                         }
                     },
@@ -1828,14 +1922,14 @@ fun EditorScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     if (optionsOpen) { ToolOptionsBar(toolbarState, vertical = false); Spacer(Modifier.height(6.dp)) }
-                    Toolbar(toolbarState, visibleTools, false, Sym.ExpandLess, Sym.ExpandMore)
+                    Toolbar(toolbarState, visibleTools, false, Sym.ExpandLess, Sym.ExpandMore, hiddenTools = settings.toolOrder.filter { it in settings.hiddenTools }, onToolHidden = app.settings::setToolHidden)
                 }
                 ToolbarPosition.LEFT -> Box(
                     Modifier.fillMaxSize().padding(start = 6.dp, top = BarSpan + 6.dp, bottom = 6.dp),
                     contentAlignment = Alignment.CenterStart,
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Toolbar(toolbarState, visibleTools, true, Sym.ChevronRight, Sym.ChevronLeft)
+                        Toolbar(toolbarState, visibleTools, true, Sym.ChevronRight, Sym.ChevronLeft, hiddenTools = settings.toolOrder.filter { it in settings.hiddenTools }, onToolHidden = app.settings::setToolHidden)
                         if (optionsOpen) { Spacer(Modifier.width(6.dp)); ToolOptionsBar(toolbarState, vertical = true) }
                     }
                 }
@@ -1845,7 +1939,7 @@ fun EditorScreen(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (optionsOpen) { ToolOptionsBar(toolbarState, vertical = true); Spacer(Modifier.width(6.dp)) }
-                        Toolbar(toolbarState, visibleTools, true, Sym.ChevronLeft, Sym.ChevronRight)
+                        Toolbar(toolbarState, visibleTools, true, Sym.ChevronLeft, Sym.ChevronRight, hiddenTools = settings.toolOrder.filter { it in settings.hiddenTools }, onToolHidden = app.settings::setToolHidden)
                     }
                 }
             }
@@ -1892,6 +1986,7 @@ fun EditorScreen(
                 )
             }
         }
+        if (active && settings.hoverPreviews) EditorNotebookHoverOverlay(notebookHover)
     }
 }
 

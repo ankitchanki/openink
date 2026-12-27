@@ -1,5 +1,6 @@
 package io.github.parthkinkar.openink
 
+import io.github.parthkinkar.openink.ui.editorHoverPreviewWidth
 import io.github.parthkinkar.openink.ui.hoverPreviewWidth
 import io.github.parthkinkar.openink.ui.previewPlacement
 import org.junit.Assert.assertEquals
@@ -30,6 +31,14 @@ class StylusPreviewPlacementTest {
                 assertTrue(p.y + p.height <= h)
             }
         }
+    }
+
+    @Test fun fullEditorPreviewRemainsBounded() {
+        assertEquals(1600, editorHoverPreviewWidth(1000f, 500f))
+        assertEquals(1000, editorHoverPreviewWidth(500f, 1000f))
+        assertEquals(1413, editorHoverPreviewWidth(595f, 842f))
+        assertEquals(0, editorHoverPreviewWidth(1f, 100000f))
+        assertEquals(0, editorHoverPreviewWidth(Float.NaN, 100f))
     }
 
     @Test fun bitmapSizeIsBounded() {

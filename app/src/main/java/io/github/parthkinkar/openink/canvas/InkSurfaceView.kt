@@ -210,6 +210,10 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     /** Region a stroke starting at this document point belongs to, or null if it can't start here. */
     protected abstract fun regionForNewStroke(docX: Float, docY: Float): RegionAccess?
 
+    /** True for an empty gutter outside the paper, allowing a small document-space tolerance.
+     * Infinite canvases have no gutter. Evaluated once, when the pen goes down. */
+    protected open fun startsInGutter(docX: Float, docY: Float, tolerance: Float): Boolean = false
+
     /** Regions whose ink may overlap this document rectangle. */
     protected abstract fun regionsIn(left: Float, top: Float, right: Float, bottom: Float): List<RegionAccess>
 
@@ -278,6 +282,9 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     /** Whether dragging past the bottom builds up a [pull]. */
     protected open fun canPull(): Boolean = false
 
+    /** Ordinary paper notebooks can use the existing deliberate pull-to-add gesture from the gutter. */
+    protected open fun canGutterPull(): Boolean = false
+
     /** The gesture ended with [pull] > 0 (the pull is reset afterwards). */
     protected open fun onPullReleased(pull: Float) {}
 
@@ -295,6 +302,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
      * swipe or fling that reaches the end never adds a page by accident.
      */
     private var pullArmed = false
+    private var gutterPagePull = false
 
     private fun atBottomEnd(): Boolean {
         scrollBounds(bounds)
@@ -317,6 +325,8 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         pull = 0f
         redraw()
         if (release) onPullReleased(p)
+        // Editor overlays attached to page corners must follow the page back after any pull.
+        onViewportChanged()
     }
 
     /** Paper colour under the middle of the screen; the pen palette follows it. */
@@ -651,6 +661,9 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        stickyControl = null
+        stickyTouchRemainder = false
+        endStickyPeek()
         pacer.release()
     }
 
@@ -765,12 +778,12 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
 
     // ---- Touch input -------------------------------------------------------------------------
 
-    private enum class Mode { IDLE, DRAW, ERASE, PAN, ZOOM, LASSO, MOVE, SCALE, ROTATE, SHAPE, TEXT_TAP, TEXT_DRAG, TEXT_HANDLE, LASER, BLOCKED, TABLE, LINE, SPACE }
+    private enum class Mode { IDLE, DRAW, ERASE, PAN, GUTTER_PAN, ZOOM, LASSO, MOVE, SCALE, ROTATE, SHAPE, TEXT_TAP, TEXT_DRAG, TEXT_HANDLE, LASER, BLOCKED, TABLE, LINE, SPACE }
 
     private val Mode.isSelecting get() = this == Mode.LASSO || this == Mode.MOVE || this == Mode.SCALE || this == Mode.ROTATE
 
     /** Modes where the pen or finger is doing something (a palm or extra finger mustn't turn it into a zoom). */
-    private val Mode.isWorking get() = this == Mode.DRAW || this == Mode.ERASE || this == Mode.LASER || this == Mode.BLOCKED || this == Mode.LINE || this == Mode.SPACE || isSelecting
+    private val Mode.isWorking get() = this == Mode.DRAW || this == Mode.ERASE || this == Mode.LASER || this == Mode.BLOCKED || this == Mode.LINE || this == Mode.SPACE || this == Mode.GUTTER_PAN || isSelecting
 
     private var mode = Mode.IDLE
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
@@ -793,8 +806,10 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
             if (printedArea != null) { printedArea = null; redraw(); onSelectionChanged() }
         }
         if (crop != null) { handleCropTouch(event); return true }
+        if ((stickyControl != null || stickyTouchRemainder) && handleStickyControlTouch(event)) return true
         if (watchFingerTaps(event)) return true
         if (handleRulerTouch(event)) return true
+        if (handleStickyControlTouch(event)) return true
         if (handleTaskMarkTouch(event)) return true
         if (handlePdfLinkTouch(event)) return true
         if (mode == Mode.IDLE && handleOverlayTouch(event)) return true
@@ -826,7 +841,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
             MotionEvent.ACTION_MOVE -> when (mode) {
                 Mode.DRAW -> moveDraw(event)
                 Mode.ERASE -> moveErase(event)
-                Mode.PAN -> movePan(event)
+                Mode.PAN, Mode.GUTTER_PAN -> movePan(event)
                 Mode.ZOOM -> moveZoom(event)
                 Mode.LASSO -> moveLasso(event)
                 Mode.MOVE, Mode.SCALE, Mode.ROTATE -> moveTransform(event)
@@ -925,11 +940,16 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         val sideButton = stylus && (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
         val erase = tool == Tool.ERASER || toolType == MotionEvent.TOOL_TYPE_ERASER || sideButton
         eraseWithTool = tool == Tool.ERASER && toolType != MotionEvent.TOOL_TYPE_ERASER && !sideButton
+        val gutterPan = !viewOnly && GutterScroll.shouldPan(tool, stylus, erase) {
+            // A few screen dp of leeway stays the same at any zoom.
+            startsInGutter(toDocX(event.getX(index)), toDocY(event.getY(index)), GutterScroll.tolerance(density, scale))
+        }
         // Starting to write or erase puts a text selection away; scrolling keeps it.
-        if (!viewOnly && (stylus || !stylusOnly)) clearTextSelection()
+        if (!viewOnly && !gutterPan && (stylus || !stylusOnly)) clearTextSelection()
         when {
             viewOnly -> { startPan(event, index); startLongPress(event, index) } // view-only: pen and finger just scroll
             !stylus && stylusOnly -> { startPan(event, index); startLongPress(event, index) }
+            gutterPan -> startPan(event, index, gutter = true)
             erase -> startErase(event, index, stylus)
             tool == Tool.LASSO -> startSelectGesture(event, index, stylus)
             tool == Tool.SHAPE -> startShape(event, index, stylus)
@@ -2230,13 +2250,16 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
 
     // Panning and zooming
 
-    private fun startPan(event: MotionEvent, index: Int) {
+    private fun startPan(event: MotionEvent, index: Int, gutter: Boolean = false) {
         inProgressLayer.requestHandoff()
         activePointerId = event.getPointerId(index)
-        activeIsStylus = false
+        // A gutter drag belongs to the pen until lift; palms must not turn it into a pinch.
+        activeIsStylus = gutter
         lastX = event.getX(index)
         lastY = event.getY(index)
-        mode = Mode.PAN
+        mode = if (gutter) Mode.GUTTER_PAN else Mode.PAN
+        gutterPagePull = gutter && canGutterPull()
+        if (gutter) pullArmed = atBottomEnd()
         velocityTracker?.recycle()
         velocityTracker = VelocityTracker.obtain().also { it.addMovement(event) }
     }
@@ -2246,12 +2269,15 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         if (index < 0) return
         velocityTracker?.addMovement(event)
         offsetX += event.getX(index) - lastX
-        offsetY += consumePull(event.getY(index) - lastY)
+        val dy = event.getY(index) - lastY
+        val allowPull = GutterScroll.allowsPagePull(mode == Mode.GUTTER_PAN, gutterPagePull)
+        offsetY += if (allowPull) consumePull(dy) else dy
         val wantedY = offsetY
         lastX = event.getX(index)
         lastY = event.getY(index)
         clampViewport()
-        addPull(wantedY)
+        // PDF gutter drags remain navigation-only; plain paper notebooks can deliberately pull to add a page.
+        if (allowPull) addPull(wantedY)
         notifyUserScroll()
     }
 
@@ -2359,7 +2385,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
             }
             Mode.LASSO -> endLasso()
             Mode.MOVE, Mode.SCALE, Mode.ROTATE -> endTransform(commit = true)
-            Mode.PAN -> velocityTracker?.let {
+            Mode.PAN, Mode.GUTTER_PAN -> velocityTracker?.let {
                 it.addMovement(event)
                 it.computeCurrentVelocity(1000)
                 val vy = it.getYVelocity(activePointerId)
@@ -3879,16 +3905,129 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         val y = toDocY(sy)
         val slop = slopDp * density / scale
         for (region in regionsIn(x - slop, y - slop, x + slop, y + slop)) {
+            val lx = x - region.originX
+            val ly = y - region.originY
+            // A marker's touch slop must not steal stylus scrolling in the page's black gutter.
+            if (regionWidth(region.key)?.let { lx !in 0f..it } == true ||
+                regionHeight(region.key)?.let { ly !in 0f..it } == true) continue
             for (e in region.elements.asReversed()) {
                 if (e !is StickyElement || isHidden(e) || e.id == editingElementId) continue
-                val lx = x - region.originX
-                val ly = y - region.originY
                 if (StickyFold.hits(e, lx, ly, slop)) return region.key to e
                 // On an open note, away from its button: notes underneath can't be reached there.
                 if (!e.folded && ElementGeometry.bounds(e, 0f, 0f, RectF()).contains(lx, ly)) return null
             }
         }
         return null
+    }
+
+    /** A deliberate screen-only delete button, never active during hover or view-only. */
+    var onStickyDeleteRequested: (regionKey: String, note: StickyElement) -> Unit = { _, _ -> }
+
+    private fun stickyDeleteAt(sx: Float, sy: Float, slopDp: Float): Pair<String, StickyElement>? {
+        if (notesHidden || viewOnly) return null
+        val x = toDocX(sx)
+        val y = toDocY(sy)
+        val slop = slopDp * density / scale
+        for (r in regionsIn(x - slop, y - slop, x + slop, y + slop)) {
+            val lx = x - r.originX
+            val ly = y - r.originY
+            if (regionWidth(r.key)?.let { lx !in 0f..it } == true ||
+                regionHeight(r.key)?.let { ly !in 0f..it } == true) continue
+            for (e in r.elements.asReversed()) {
+                if (e !is StickyElement || isHidden(e) || e.id == editingElementId) continue
+                if (StickyControls.deleteHits(e, lx, ly, slop)) return r.key to e
+                if (ElementGeometry.bounds(e, 0f, 0f, RectF()).contains(lx, ly)) return null
+            }
+        }
+        return null
+    }
+
+    /** Own just the pen-down pointer and keep a live display-only marker until its release.
+     * A tap opens it; a drag stays folded and is one undoable move. A cancelled drag saves nothing. */
+    private class StickyControl(
+        val key: String, val note: StickyElement,
+        val pointer: Int, val x: Float, val y: Float,
+        val scale: Float, val delete: Boolean,
+    ) {
+        var moved = false
+        var preview = note
+    }
+
+    private var stickyControl: StickyControl? = null
+    private var stickyTouchRemainder = false
+
+    /** Confirm at the UI, then recheck that the very note is still here before removing it. */
+    fun deleteSticky(regionKey: String, note: StickyElement) {
+        if (viewOnly) return
+        val current = region(regionKey, create = false)?.elements?.firstOrNull { it.id == note.id } as? StickyElement ?: return
+        if (current != note) return
+        endStickyPeek()
+        replaceObject(regionKey, current, null)
+    }
+
+    private fun handleStickyControlTouch(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        if (action == MotionEvent.ACTION_DOWN) {
+            stickyControl = null
+            stickyTouchRemainder = false
+            if (viewOnly || tool == Tool.LASSO || tool == Tool.ERASER) return false
+            val type = event.getToolType(0)
+            val stylus = type == MotionEvent.TOOL_TYPE_STYLUS
+            if (type == MotionEvent.TOOL_TYPE_ERASER ||
+                (stylus && (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0)) return false
+            // A finger still scrolls in stylus-only mode (its quick tap is handled later).
+            if (!stylus && stylusOnly) return false
+            val hitDelete = stickyDeleteAt(event.x, event.y, if (stylus) 3f else 8f)
+            val hit = hitDelete ?: stickyFoldAt(event.x, event.y, 3f)
+                ?.takeIf { stylus && it.second.folded } ?: return false
+            // The note may be selected for another tool; this control acts directly on the object.
+            scroller.forceFinished(true)
+            endPull(release = false)
+            endStickyPeek()
+            removeCallbacks(longPress)
+            stickyControl = StickyControl(hit.first, hit.second, event.getPointerId(0), event.x, event.y, scale, hitDelete != null)
+            return true
+        }
+        val g = stickyControl
+        if (g == null) {
+            val consume = stickyTouchRemainder
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) stickyTouchRemainder = false
+            return consume
+        }
+        fun update(i: Int) {
+            if (i < 0) return
+            val dx = event.getX(i) - g.x
+            val dy = event.getY(i) - g.y
+            if (!g.moved && hypot(dx, dy) > ViewConfiguration.get(context).scaledTouchSlop) g.moved = true
+            if (g.moved && !g.delete) {
+                g.preview = StickyControls.movedMarker(g.note, dx / g.scale, dy / g.scale, regionWidth(g.key), regionHeight(g.key))
+                redraw()
+            }
+        }
+        when (action) {
+            MotionEvent.ACTION_MOVE -> update(event.findPointerIndex(g.pointer))
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> if (event.getPointerId(event.actionIndex) == g.pointer) {
+                update(event.actionIndex)
+                stickyControl = null
+                stickyTouchRemainder = action == MotionEvent.ACTION_POINTER_UP
+                // Android reports a cancelled palm-rejected touch via flags, not just ACTION_CANCEL.
+                val current = region(g.key, create = false)?.elements?.firstOrNull { it.id == g.note.id }
+                val cancelled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && (event.flags and MotionEvent.FLAG_CANCELED) != 0
+                if (!cancelled && !viewOnly && current == g.note) {
+                    if (!g.moved && g.delete) onStickyDeleteRequested(g.key, g.note)
+                    else if (!g.moved) toggleSticky(g.key, g.note)
+                    else if (!g.delete && g.preview != g.note) replaceObject(g.key, g.note, g.preview)
+                }
+                redraw()
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                stickyControl = null
+                stickyTouchRemainder = false
+                redraw()
+            }
+        }
+        // In particular, an extra palm cannot turn a marker drag into a pinch or ink.
+        return true
     }
 
     private var foldAnim: ValueAnimator? = null
@@ -3945,8 +4084,10 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     /** A note on the page, already in the colours it's shown in. */
     private fun drawSticky(canvas: Canvas, e: StickyElement) {
         if (e.id == foldId) { StickyFold.drawBetween(canvas, e.opened(), foldOpenness); return }
-        ElementPainter.draw(canvas, e, null)
-        if (!e.folded) StickyFold.drawButton(canvas, e)
+        val drag = stickyControl?.takeIf { !it.delete && it.moved && it.note.id == e.id }
+        val displayed = if (drag != null) e.copy(cx = drag.preview.cx, cy = drag.preview.cy) else e
+        ElementPainter.draw(canvas, displayed, null)
+        if (!displayed.folded) StickyFold.drawButton(canvas, displayed, showDelete = !viewOnly)
     }
 
     /** The folded note the pen hovers over, and whether it's shown yet (after a moment). */
@@ -3955,8 +4096,8 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     private val showPeek = Runnable { peekShown = true; redraw() }
 
     private fun watchStickyPeek(event: MotionEvent) {
-        val at = if (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT) null
-        else stickyFoldAt(event.x, event.y, 3f)?.takeIf { it.second.folded && it.second.text.isNotBlank() }
+        val at = if (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT || stickyControl != null) null
+        else stickyFoldAt(event.x, event.y, 3f)?.takeIf { it.second.folded }
         if (at == peek) return
         endStickyPeek()
         peek = at
@@ -4357,6 +4498,9 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
                 }
                 // A still finger tap on a folded note, or on an open note's fold button.
                 if (mode == Mode.PAN && quick && hypot(event.x - fingerDownX, event.y - fingerDownY) <= ViewConfiguration.get(context).scaledTouchSlop) {
+                    if (!viewOnly && tool != Tool.LASSO && tool != Tool.ERASER) {
+                        stickyDeleteAt(event.x, event.y, 8f)?.let { (key, note) -> onStickyDeleteRequested(key, note); return }
+                    }
                     stickyFoldAt(event.x, event.y, 8f)?.let { (key, note) -> toggleSticky(key, note); return }
                 }
                 // A finger tap with the table tool (fingers scroll): pick a table, or type in a cell of the picked one.

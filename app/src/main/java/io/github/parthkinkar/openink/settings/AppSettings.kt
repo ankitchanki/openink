@@ -86,6 +86,8 @@ data class AppSettings(
     /** Every tool, in the user's order. Tools added in a later app version are appended. */
     val toolOrder: List<ToolId> = ToolId.entries,
     val hiddenTools: Set<ToolId> = emptySet(),
+    /** null = responsive default; empty = deliberately no ordinary shortcuts. */
+    val rightToolbarPins: List<RightToolbarAction>? = null,
     /** Recently opened notebooks, newest first (for the note picker). */
     val recentNotebooks: List<String> = emptyList(),
     /** Starred in the template library, in the order they were starred. */
@@ -118,6 +120,8 @@ data class AppSettings(
     val keepScreenOn: Boolean = false,
     /** Holding the pen over a notebook or page shows a larger picture of it. */
     val hoverPreviews: Boolean = true,
+    /** Select the hovered drawing tool after a deliberate stylus dwell (off by default). */
+    val hoverToolSelection: Boolean = false,
     /** Night mode also darkens inserted pictures (off: they keep their real colours). */
     val nightInvertPictures: Boolean = false,
     /** Night mode shows light paper pure black instead of dark grey. */
@@ -142,6 +146,8 @@ data class AppSettings(
     val librarySort: LibrarySort = LibrarySort.MODIFIED,
     /** The library's sidebar is folded into the narrow rail (wide screens; narrow ones always use the rail). */
     val sidebarCollapsed: Boolean = false,
+    /** Where the compact Pages sidebar in the editor opens. */
+    val pagesSidebarRight: Boolean = false,
     /** All notebooks is grouped by folder (notebooks without a folder first), each group in [librarySort] order. */
     val notebooksByFolder: Boolean = true,
     /** Model chosen for summaries on the AI models page (catalogue id or "import:<id>"); empty = the recommended one. */
@@ -191,6 +197,7 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
     private val keyToolbar = stringPreferencesKey("toolbar_position")
     private val keyOrder = stringPreferencesKey("tool_order")
     private val keyHidden = stringPreferencesKey("hidden_tools")
+    private val keyRightToolbarPins = stringPreferencesKey("right_toolbar_pins")
     private val keyRecent = stringPreferencesKey("recent_notebooks")
     private val keyTools = stringPreferencesKey("tool_choices")
     private val keyPenLinks = booleanPreferencesKey("pen_opens_links")
@@ -207,6 +214,7 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
     private val keyThreeFingerTap = stringPreferencesKey("three_finger_tap")
     private val keyKeepScreenOn = booleanPreferencesKey("keep_screen_on")
     private val keyHoverPreviews = booleanPreferencesKey("hover_previews")
+    private val keyHoverToolSelection = booleanPreferencesKey("hover_tool_selection")
     private val keyNightPictures = booleanPreferencesKey("night_invert_pictures")
     private val keyNightBlack = booleanPreferencesKey("night_black_paper")
     private val keyPureBlack = booleanPreferencesKey("pure_black")
@@ -223,6 +231,7 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
     private val keyLibraryView = stringPreferencesKey("library_view")
     private val keyLibrarySort = stringPreferencesKey("library_sort")
     private val keySidebarCollapsed = booleanPreferencesKey("library_sidebar_collapsed")
+    private val keyPagesSidebarRight = booleanPreferencesKey("pages_sidebar_right")
     private val keyNotebooksByFolder = booleanPreferencesKey("library_notebooks_by_folder")
     private val keySummaryModel = stringPreferencesKey("ai_summary_model")
     private val keyModelsMobileData = booleanPreferencesKey("ai_models_mobile_data")
@@ -262,6 +271,7 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
             toolOrder = order,
             hiddenTools = this[keyHidden].orEmpty().split(',')
                 .mapNotNull { name -> ToolId.entries.firstOrNull { it.name == name } }.toSet(),
+            rightToolbarPins = RightToolbarPins.decode(this[keyRightToolbarPins]),
             recentNotebooks = this[keyRecent].orEmpty().split(',').filter { it.isNotEmpty() },
             favouriteTemplates = readTemplates(this[keyFavouriteTemplates]),
             recentLooks = readLooks(this[keyRecentLooks]),
@@ -279,6 +289,7 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
             threeFingerTap = TapAction.entries.firstOrNull { it.name == this[keyThreeFingerTap] } ?: TapAction.REDO,
             keepScreenOn = this[keyKeepScreenOn] ?: false,
             hoverPreviews = this[keyHoverPreviews] ?: true,
+            hoverToolSelection = this[keyHoverToolSelection] ?: false,
             nightInvertPictures = this[keyNightPictures] ?: false,
             nightBlackPaper = this[keyNightBlack] ?: false,
             pureBlack = this[keyPureBlack] ?: false,
@@ -292,6 +303,7 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
             libraryView = LibraryView.entries.firstOrNull { it.name == this[keyLibraryView] } ?: LibraryView.GRID,
             librarySort = LibrarySort.entries.firstOrNull { it.name == this[keyLibrarySort] } ?: LibrarySort.MODIFIED,
             sidebarCollapsed = this[keySidebarCollapsed] ?: false,
+            pagesSidebarRight = this[keyPagesSidebarRight] ?: false,
             notebooksByFolder = this[keyNotebooksByFolder] ?: true,
             summaryModel = this[keySummaryModel].orEmpty(),
             modelsMobileData = this[keyModelsMobileData] ?: false,
@@ -398,6 +410,7 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
 
     fun setKeepScreenOn(on: Boolean) = save { it[keyKeepScreenOn] = on }
     fun setHoverPreviews(on: Boolean) = save { it[keyHoverPreviews] = on }
+    fun setHoverToolSelection(on: Boolean) = save { it[keyHoverToolSelection] = on }
 
     fun setNightInvertPictures(on: Boolean) = save { it[keyNightPictures] = on }
 
@@ -460,6 +473,7 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
 
     fun setLibraryView(view: LibraryView) = save { it[keyLibraryView] = view.name }
     fun setSidebarCollapsed(collapsed: Boolean) = save { it[keySidebarCollapsed] = collapsed }
+    fun setPagesSidebarRight(right: Boolean) = save { it[keyPagesSidebarRight] = right }
     fun setNotebooksByFolder(byFolder: Boolean) = save { it[keyNotebooksByFolder] = byFolder }
 
     fun setLibrarySort(sort: LibrarySort) = save { it[keyLibrarySort] = sort.name }
@@ -467,11 +481,17 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
     fun setToolOrder(order: List<ToolId>) = save { it[keyOrder] = order.joinToString(",") { t -> t.name } }
 
     /** Hides or shows a tool. The last visible tool can't be hidden. */
-    fun setToolHidden(tool: ToolId, hidden: Boolean) {
-        val current = state.value
-        val next = if (hidden) current.hiddenTools + tool else current.hiddenTools - tool
-        if (current.toolOrder.none { it !in next }) return
-        save { it[keyHidden] = next.joinToString(",") { t -> t.name } }
+    fun setToolHidden(tool: ToolId, hidden: Boolean) = save { preferences ->
+        val current = preferences[keyHidden].orEmpty().split(',')
+            .mapNotNull { name -> ToolId.entries.firstOrNull { it.name == name } }.toSet()
+        val next = if (hidden) current + tool else current - tool
+        if (ToolId.entries.any { it !in next }) {
+            preferences[keyHidden] = next.joinToString(",") { t -> t.name }
+        }
+    }
+
+    fun setRightToolbarPins(pins: List<RightToolbarAction>?) = save {
+        if (pins == null) it.remove(keyRightToolbarPins) else it[keyRightToolbarPins] = RightToolbarPins.encode(pins)
     }
 
     fun resetToolbar() = save {
