@@ -25,6 +25,7 @@ val BarButtonSize = 40.dp
  * Compact round icon button for the floating bars. Same parameters as Material's IconButton,
  * so it's a drop-in replacement, but [BarButtonSize] instead of 48 dp.
  */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun BarButton(
     onClick: () -> Unit,
