@@ -37,30 +37,45 @@ internal object HoverBadgePlacement {
     }
 }
 
-internal enum class HoverBadgeSymbol { INK, ERASER, NONE }
+internal enum class HoverBadgeSymbol { INK, ERASER, TAPE, OTHER }
+
+/** Keep ink markers proportional to the screen nib, but never let them dominate the page. */
+internal object HoverMarkerGeometry {
+    fun inkDiameter(requestedPx: Float, density: Float): Float =
+        (requestedPx.takeIf { it.isFinite() && it > 0f } ?: 4f * density)
+            .coerceIn(4f * density, 10f * density)
+
+    fun bounds(x: Float, y: Float, symbol: HoverBadgeSymbol, requestedPx: Float, density: Float, area: HoverBadgeBounds): HoverBadgeBounds? {
+        if (!area.contains(x, y)) return null
+        if (symbol == HoverBadgeSymbol.ERASER) {
+            // The hollow ring marks the eraser's actual screen-space footprint: keep its
+            // centre on the native pointer, including near page edges (the view clips it).
+            val radius = requestedPx.takeIf { it.isFinite() && it > 0f }?.div(2f) ?: 5f * density
+            return HoverBadgeBounds(x - radius, y - radius, x + radius, y + radius)
+        }
+        val size = if (symbol == HoverBadgeSymbol.INK) inkDiameter(requestedPx, density) else 10f * density
+        // A small offset leaves the native pen pointer visible and unmodified.
+        return HoverBadgePlacement.place(x, y, size, size, 6f * density, area)
+    }
+}
 
 /**
- * Screen-only visual layer. It never handles input or invalidates the PDF/ink rendering layer,
- * and doesn't modify Android's native S Pen cursor.
+ * Screen-only visual layer. It never handles input or invalidates the PDF/ink rendering layer.
+ * No tool labels, width text, or tooltip cards are drawn on the writing surface.
  */
 internal class StylusToolBadge(context: Context) : View(context) {
     private val d = resources.displayMetrics.density
-    private val textSizePx = 11f * resources.displayMetrics.scaledDensity
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFF7F8FC.toInt()
-        textSize = textSizePx
-    }
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1.1f * d
         strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
     }
     private val rect = RectF()
-    private var label: String? = null
-    private var symbol = HoverBadgeSymbol.NONE
+    private var symbol = HoverBadgeSymbol.OTHER
     private var ink = 0
     private var placement: HoverBadgeBounds? = null
+    private var clipArea: HoverBadgeBounds? = null
 
     init {
         isClickable = false
@@ -69,15 +84,12 @@ internal class StylusToolBadge(context: Context) : View(context) {
         setWillNotDraw(false)
     }
 
-    fun show(x: Float, y: Float, text: String, glyph: HoverBadgeSymbol, argb: Int, area: HoverBadgeBounds) {
-        val iconWidth = if (glyph == HoverBadgeSymbol.NONE) 0f else 19f * d
-        val w = 16f * d + iconWidth + textPaint.measureText(text)
-        val h = maxOf(24f * d, textPaint.fontSpacing + 7f * d)
-        val box = HoverBadgePlacement.place(x, y, w, h, 15f * d, area)
+    fun show(x: Float, y: Float, glyph: HoverBadgeSymbol, argb: Int, requestedPx: Float, area: HoverBadgeBounds) {
+        val box = HoverMarkerGeometry.bounds(x, y, glyph, requestedPx, d, area)
         if (box == null) { clear(); return }
-        if (placement == box && label == text && symbol == glyph && ink == argb) return
+        if (placement == box && clipArea == area && symbol == glyph && ink == argb) return
         placement = box
-        label = text
+        clipArea = area
         symbol = glyph
         ink = argb
         postInvalidateOnAnimation()
@@ -86,39 +98,51 @@ internal class StylusToolBadge(context: Context) : View(context) {
     fun clear() {
         if (placement == null) return
         placement = null
-        label = null
+        clipArea = null
         invalidate()
+    }
+
+    /** Paired dark/light outlines are visible on both light and dark paper, even for black ink. */
+    private inline fun contrastOutline(draw: () -> Unit) {
+        stroke.color = 0xEA20242B.toInt()
+        stroke.strokeWidth = 1.55f * d
+        draw()
+        stroke.color = 0xF2FFFFFF.toInt()
+        stroke.strokeWidth = .65f * d
+        draw()
     }
 
     override fun onDraw(canvas: Canvas) {
         val box = placement ?: return
-        val text = label ?: return
+        val area = clipArea ?: return
+        val saved = canvas.save()
+        canvas.clipRect(area.left, area.top, area.right, area.bottom)
         rect.set(box.left, box.top, box.right, box.bottom)
-        fill.color = 0xEC242832.toInt()
-        canvas.drawRoundRect(rect, 11f * d, 11f * d, fill)
-        stroke.color = 0xB0F0F2FA.toInt()
-        canvas.drawRoundRect(rect, 11f * d, 11f * d, stroke)
+        val cx = rect.centerX()
         val cy = rect.centerY()
-        var tx = box.left + 8f * d
+        val radius = (minOf(rect.width(), rect.height()) / 2f - .8f * d).coerceAtLeast(.5f * d)
         when (symbol) {
             HoverBadgeSymbol.INK -> {
-                fill.color = ink or 0xFF000000.toInt() // swatch remains readable for translucent highlighters
-                canvas.drawCircle(tx + 6f * d, cy, 5f * d, fill)
-                canvas.drawCircle(tx + 6f * d, cy, 5f * d, stroke)
-                tx += 19f * d
+                fill.color = ink or 0xFF000000.toInt() // clear swatch even for translucent highlighters
+                canvas.drawCircle(cx, cy, radius, fill)
+                contrastOutline { canvas.drawCircle(cx, cy, radius, stroke) }
             }
             HoverBadgeSymbol.ERASER -> {
-                val center = tx + 6f * d
-                canvas.save()
-                canvas.rotate(-40f, center, cy)
-                canvas.drawRoundRect(center - 5f * d, cy - 3.5f * d, center + 5f * d, cy + 3.5f * d, 1.5f * d, 1.5f * d, stroke)
-                canvas.drawLine(center + 1.4f * d, cy - 3.5f * d, center + 1.4f * d, cy + 3.5f * d, stroke)
-                canvas.restore()
-                tx += 19f * d
+                // Hollow ring: the native S Pen dot remains visible in the middle.
+                contrastOutline { canvas.drawCircle(cx, cy, radius, stroke) }
             }
-            HoverBadgeSymbol.NONE -> Unit
+            HoverBadgeSymbol.TAPE -> {
+                rect.set(cx - 4f * d, cy - 2.7f * d, cx + 4f * d, cy + 2.7f * d)
+                contrastOutline {
+                    canvas.drawRoundRect(rect, 1.2f * d, 1.2f * d, stroke)
+                    canvas.drawLine(cx + 1.5f * d, cy - 2.7f * d, cx + 1.5f * d, cy + 2.7f * d, stroke)
+                }
+            }
+            HoverBadgeSymbol.OTHER -> {
+                // Tiny neutral marker for tools without a meaningful nib footprint.
+                contrastOutline { canvas.drawCircle(cx, cy, 2f * d, stroke) }
+            }
         }
-        val fm = textPaint.fontMetrics
-        canvas.drawText(text, tx, cy - (fm.ascent + fm.descent) / 2f, textPaint)
+        canvas.restoreToCount(saved)
     }
 }

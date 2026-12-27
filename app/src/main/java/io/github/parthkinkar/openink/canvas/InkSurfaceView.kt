@@ -4957,28 +4957,15 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         val safe = HoverBadgeBounds(chrome.left + 4f * density, chrome.top + 4f * density,
             width - chrome.right - 4f * density, height - chrome.bottom - 4f * density)
         if (eraser) {
-            stylusToolBadge.show(x, y, "Eraser · ${(eraserSize.radiusDp * 2).roundToInt()} dp",
-                HoverBadgeSymbol.ERASER, 0, safe)
+            stylusToolBadge.show(x, y, HoverBadgeSymbol.ERASER, 0, eraserSize.radiusDp * 2 * density, safe)
         } else if ((tool == Tool.PEN || tool == Tool.HIGHLIGHTER) && ::brush.isInitialized) {
-            val name = if (tool == Tool.PEN) "Pen" else "Highlighter"
-            val width = java.lang.String.format(java.util.Locale.US, "%.2f", brush.size).trimEnd('0').trimEnd('.')
             val color = if (showsNight(toDocX(x), toDocY(y))) NightMode.ink(brush.colorIntArgb) else brush.colorIntArgb
-            stylusToolBadge.show(x, y, "$name · $width pt", HoverBadgeSymbol.INK, color, safe)
+            stylusToolBadge.show(x, y, HoverBadgeSymbol.INK, color, brush.size * scale, safe)
+        } else if (tool == Tool.LASER) {
+            stylusToolBadge.clear() // the laser already has its own native-position dot
         } else {
-            val label = when (tool) {
-                Tool.PEN -> "Pen"
-                Tool.HIGHLIGHTER -> "Highlighter"
-                Tool.ERASER -> "Eraser"
-                Tool.TAPE -> "Recall tape"
-                Tool.LASSO -> "Lasso select"
-                Tool.SHAPE -> "Shape"
-                Tool.TEXT -> "Text"
-                Tool.LASER -> "Laser"
-                Tool.STICKY -> "Sticky note"
-                Tool.TABLE -> "Table"
-                Tool.SPACE -> "Insert space"
-            }
-            stylusToolBadge.show(x, y, label, HoverBadgeSymbol.NONE, 0, safe)
+            val symbol = if (tool == Tool.TAPE) HoverBadgeSymbol.TAPE else HoverBadgeSymbol.OTHER
+            stylusToolBadge.show(x, y, symbol, 0, 0f, safe)
         }
     }
 
