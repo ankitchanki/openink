@@ -35,7 +35,40 @@ internal class RecallTapeReveal {
     }
 }
 
+/** Short alpha transition keeps the tape visible while exposing the answer. */
+internal class RecallTapeFade {
+    data class Frame(val alpha: Int, val animating: Boolean)
+    private data class Transition(val from: Int, val to: Int, val at: Long)
+    private val entries = mutableMapOf<String, Transition>()
+    private fun value(t: Transition, now: Long): Frame {
+        val progress = ((now - t.at).toFloat() / 150f).coerceIn(0f, 1f)
+        return Frame((t.from + (t.to - t.from) * progress).toInt().coerceIn(0, 255), progress < 1f)
+    }
+    fun frame(id: String, revealed: Boolean, now: Long): Frame {
+        val target = if (revealed) 44 else 255
+        val previous = entries[id]
+        if (previous == null && !revealed) return Frame(255, false)
+        val t = if (previous == null || previous.to != target) {
+            Transition(previous?.let { value(it, now).alpha } ?: 255, target, now).also { entries[id] = it }
+        } else previous
+        val frame = value(t, now)
+        if (!frame.animating && !revealed) entries.remove(id)
+        return frame
+    }
+    fun forget(id: String) { entries.remove(id) }
+    fun clear() { entries.clear() }
+}
+
 internal object RecallTapeGeometry {
+    /** Pick the topmost cover, including a currently transparent reveal, without touching its answer. */
+    fun topmostTouched(tapes: List<RecallTapeElement>, ax: Float, ay: Float, bx: Float, by: Float, radius: Float): RecallTapeElement? =
+        tapes.asReversed().firstOrNull { intersectsSwipe(it, ax, ay, bx, by, radius) }
+
+    data class EdgeShape(val amplitude: Float, val repeatCount: Int)
+    fun decorativeEdge(width: Float, height: Float): EdgeShape =
+        EdgeShape(minOf(5f, width / 8f, height * 0.22f).coerceAtLeast(0f),
+            (width / 10f).toInt().coerceIn(1, 120))
+
     data class Box(val left: Float, val top: Float, val right: Float, val bottom: Float) {
         val width get() = right - left
         val height get() = bottom - top
@@ -56,6 +89,19 @@ internal object RecallTapeGeometry {
             maxOf(cy - h / 2, page?.top ?: -Float.MAX_VALUE),
             minOf(cx + w / 2, page?.right ?: Float.MAX_VALUE),
             minOf(cy + h / 2, page?.bottom ?: Float.MAX_VALUE),
+        )
+        return b.takeIf { it.width >= 2f && it.height >= 2f }
+    }
+
+    /** Fixed-height straight text strip: vertical hand drift cannot create a huge rectangle. */
+    fun straightDragged(x0: Float, y0: Float, x1: Float, thickness: Float, page: Box? = null): Box? {
+        if (!listOf(x0, y0, x1, thickness).all { it.isFinite() } || abs(x1 - x0) < 4f) return null
+        val h = thickness.coerceIn(8f, 48f)
+        val b = Box(
+            maxOf(minOf(x0, x1), page?.left ?: -Float.MAX_VALUE),
+            maxOf(y0 - h / 2, page?.top ?: -Float.MAX_VALUE),
+            minOf(maxOf(x0, x1), page?.right ?: Float.MAX_VALUE),
+            minOf(y0 + h / 2, page?.bottom ?: Float.MAX_VALUE),
         )
         return b.takeIf { it.width >= 2f && it.height >= 2f }
     }

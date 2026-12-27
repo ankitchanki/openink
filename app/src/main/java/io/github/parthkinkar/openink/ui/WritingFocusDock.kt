@@ -2,6 +2,7 @@ package io.github.parthkinkar.openink.ui
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -12,6 +13,8 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
@@ -37,6 +40,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,9 +52,13 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -66,6 +74,7 @@ import io.github.parthkinkar.openink.canvas.FavouritePen
 import io.github.parthkinkar.openink.canvas.PenType
 import io.github.parthkinkar.openink.canvas.Tool
 import io.github.parthkinkar.openink.canvas.WidthKind
+import io.github.parthkinkar.openink.settings.FocusPaletteShortcut
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -99,27 +108,91 @@ internal object RadialDockGeometry {
     }
 }
 
-/** Center the expanded puck on the tap or pen-button location, clamped inside the active pane. */
+/** Saved fractions of the collapsed puck's usable travel, never raw screen coordinates. */
+internal data class FocusPuckPosition(val x: Float = 1f, val y: Float = 0.5f)
+
+internal object FocusPuckGeometry {
+    /** Keep the puck outside the sidebar, top controls and other reserved screen edges. */
+    fun inset(pane: IntRect, left: Int, top: Int, right: Int, bottom: Int): IntRect {
+        val l = (pane.left + left.coerceAtLeast(0)).coerceAtMost(pane.right)
+        val t = (pane.top + top.coerceAtLeast(0)).coerceAtMost(pane.bottom)
+        val r = (pane.right - right.coerceAtLeast(0)).coerceAtLeast(l)
+        val b = (pane.bottom - bottom.coerceAtLeast(0)).coerceAtLeast(t)
+        return IntRect(l, t, r, b)
+    }
+
+    private fun travel(size: Int, bubble: Int, margin: Int): Float =
+        (size - bubble - 2 * margin).coerceAtLeast(0).toFloat()
+
+    fun center(pane: IntRect, position: FocusPuckPosition, width: Int, height: Int, margin: Int): Offset {
+        // Normally margin + half the dock. In an unusually narrow pane it is measured smaller.
+        return Offset(
+            pane.left + (margin + width / 2f).coerceAtMost(pane.width / 2f) +
+                travel(pane.width, width, margin) * position.x.coerceIn(0f, 1f),
+            pane.top + (margin + height / 2f).coerceAtMost(pane.height / 2f) +
+                travel(pane.height, height, margin) * position.y.coerceIn(0f, 1f),
+        )
+    }
+
+    fun move(pane: IntRect, position: FocusPuckPosition, delta: Offset, width: Int, height: Int, margin: Int): FocusPuckPosition {
+        val horizontal = travel(pane.width, width, margin)
+        val vertical = travel(pane.height, height, margin)
+        return FocusPuckPosition(
+            if (horizontal > 0f) (position.x + delta.x / horizontal).coerceIn(0f, 1f) else position.x,
+            if (vertical > 0f) (position.y + delta.y / vertical).coerceIn(0f, 1f) else position.y,
+        )
+    }
+}
+
+/** The very same gesture is either a tap or a drag, never both on pointer-up. */
+internal class FocusPuckDrag(private val start: Offset, private val slop: Float) {
+    var moved = false
+        private set
+    private var previous = start
+
+    fun step(point: Offset): Offset {
+        if (!moved) {
+            if ((point - start).getDistance() <= slop) return Offset.Zero
+            moved = true
+        }
+        return (point - previous).also { previous = point }
+    }
+}
+
+/** The palette is anchored at the tap/pen point, independently of the movable closed puck. */
 @Composable
 internal fun WritingFocusDockPlacement(
     pane: IntRect, anchor: Offset?, open: Boolean,
-    content: @Composable (paletteOnLeft: Boolean, cardWidth: Dp) -> Unit,
+    savedPuck: FocusPuckPosition, onSavePuck: (FocusPuckPosition) -> Unit,
+    savedShortcuts: List<FocusPaletteShortcut>, onSaveShortcuts: (List<FocusPaletteShortcut>) -> Unit,
+    state: ToolbarState, onPuckTap: (Offset) -> Unit, onDismiss: () -> Unit, onRestore: () -> Unit,
 ) {
     val density = LocalDensity.current
     val margin = with(density) { 8.dp.roundToPx() }
     val bubble = with(density) { BarButtonSize.roundToPx() }
+    val collapsedWidth = with(density) { (BarButtonSize * 2).roundToPx() }
     val cardWidth = with(density) { (minOf(pane.width, pane.height) - 2 * margin).coerceAtLeast(1).toDp() }.coerceAtMost(224.dp)
-    val onLeft = anchor == null || anchor.x >= pane.left + pane.width / 2f
-    Layout(content = { content(onLeft, cardWidth) }, modifier = Modifier.fillMaxSize()) { measurables, constraints ->
+    var puck by remember(savedPuck) { mutableStateOf(savedPuck) }
+    val puckCenter = FocusPuckGeometry.center(pane, puck, collapsedWidth, bubble, margin)
+
+    Layout(content = {
+        WritingFocusDock(
+            state = state, open = open, cardWidth = cardWidth,
+            savedShortcuts = savedShortcuts, onSaveShortcuts = onSaveShortcuts,
+            onToggle = { onPuckTap(puckCenter) }, onDismiss = onDismiss, onRestore = onRestore,
+            onMove = { delta -> puck = FocusPuckGeometry.move(pane, puck, delta, collapsedWidth, bubble, margin) },
+            onMoveEnd = { onSavePuck(puck) },
+        )
+    }, modifier = Modifier.fillMaxSize()) { measurables, constraints ->
         val width = constraints.maxWidth
         val height = constraints.maxHeight
         val child = measurables.single().measure(Constraints(
             maxWidth = (pane.width - 2 * margin).coerceIn(0, width),
             maxHeight = (pane.height - 2 * margin).coerceIn(0, height),
         ))
-        // Keep the short exit animation at the pen position, then return the closed bubble to
-        // the edge so the user can immediately write at the original spot.
-        val point = anchor.takeIf { open || child.width > bubble + 1 || child.height > bubble + 1 }
+        // Keep the short exit animation at the opening point; return the closed puck to its
+        // saved position, not the pen point where the temporary palette appeared.
+        val point = if (open || child.width > collapsedWidth + 1 || child.height > bubble + 1) anchor ?: puckCenter else puckCenter
         val p = RadialDockGeometry.position(pane, point, child.width, child.height, margin)
         layout(width, height) {
             child.place(p.x.coerceIn(0, (width - child.width).coerceAtLeast(0)),
@@ -128,10 +201,11 @@ internal fun WritingFocusDockPlacement(
     }
 }
 
-private enum class FocusSection { RING, TOOLS, COLOURS, SIZE }
+private enum class FocusSection { RING, TOOLS, COLOURS, SIZE, CUSTOMIZE }
 private enum class RingAction(val label: String) {
     COLOUR("Ink colour"), SIZE("Thickness"), UNDO("Undo"), REDO("Redo"),
     RESTORE("Restore full toolbar"), CLOSE("Close quick palette"), ERASER("Eraser"), HIGHLIGHTER("Highlighter"),
+    PEN("Pen"), PEN_STYLES("Pen styles & favourites"), CUSTOMIZE("Customize quick palette"),
 }
 
 /**
@@ -139,27 +213,40 @@ private enum class RingAction(val label: String) {
  * the surrounding paper dismisses the palette and still begins a normal stroke.
  */
 @Composable
-internal fun WritingFocusDock(
-    state: ToolbarState, open: Boolean, @Suppress("UNUSED_PARAMETER") paletteOnLeft: Boolean, cardWidth: Dp,
+private fun WritingFocusDock(
+    state: ToolbarState, open: Boolean, cardWidth: Dp,
+    savedShortcuts: List<FocusPaletteShortcut>, onSaveShortcuts: (List<FocusPaletteShortcut>) -> Unit,
     onToggle: () -> Unit, onDismiss: () -> Unit, onRestore: () -> Unit,
+    onMove: (Offset) -> Unit, onMoveEnd: () -> Unit,
 ) {
     val c = Oi.colors
     var section by remember { mutableStateOf(FocusSection.RING) }
+    var shortcuts by remember(savedShortcuts) { mutableStateOf(savedShortcuts) }
+    val customize: (List<FocusPaletteShortcut>) -> Unit = { next ->
+        shortcuts = next
+        onSaveShortcuts(next)
+    }
     val back: () -> Unit = { section = FocusSection.RING }
     val select: (() -> Unit) -> Unit = { action ->
         if (open) { action(); onDismiss() }
     }
     LaunchedEffect(open) { if (!open) section = FocusSection.RING }
+    val visibility = remember { MutableTransitionState(open) }.apply { targetState = open }
     Box(contentAlignment = Alignment.Center) {
-        if (!open) FloatingBar(dock = true) {
-            BarButton(onClick = onToggle, name = "Open quick writing palette") {
-                Box(Modifier.size(34.dp).background(c.card, CircleShape), contentAlignment = Alignment.Center) {
-                    QuickToolGlyph(state.tool, state, c.text)
+        if (!open && visibility.isIdle && !visibility.currentState) FloatingBar(dock = true) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                MovablePuck(onToggle, onMove, onMoveEnd) {
+                    Box(Modifier.size(34.dp).background(c.card, CircleShape), contentAlignment = Alignment.Center) {
+                        QuickToolGlyph(state.tool, state, c.text)
+                    }
+                }
+                BarButton(onClick = onRestore, name = "Restore full toolbar") {
+                    SymIcon(Sym.Expand, size = 20.dp, tint = c.textMuted, contentDescription = "Restore full toolbar")
                 }
             }
         }
         AnimatedVisibility(
-            visible = open,
+            visibleState = visibility,
             enter = fadeIn(tween(120)) + scaleIn(
                 spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
                 initialScale = 0.68f, transformOrigin = TransformOrigin.Center,
@@ -172,7 +259,7 @@ internal fun WritingFocusDock(
                 val choose: (() -> Unit) -> Unit = { action -> if (active) select(action) }
                 when (shown) {
                     FocusSection.RING -> MainRing(
-                        size = cardWidth, state = state,
+                        size = cardWidth, state = state, shortcuts = shortcuts,
                         onSection = { if (active) section = it },
                         onSelect = choose,
                         onClose = { if (active) onDismiss() },
@@ -181,10 +268,66 @@ internal fun WritingFocusDock(
                     FocusSection.TOOLS -> ToolsCarousel(cardWidth, state, { if (active) back() }, choose)
                     FocusSection.COLOURS -> ColourRing(cardWidth, state, { if (active) back() }, choose)
                     FocusSection.SIZE -> SizeRing(cardWidth, state, { if (active) back() }, choose)
+                    FocusSection.CUSTOMIZE -> CustomizePalette(cardWidth, shortcuts, { if (active) back() }) {
+                        if (active) customize(it)
+                    }
                 }
             }
         }
     }
+}
+
+/**
+ * A single pointer recognizer gives the drag exclusive ownership of pointer-up after slop.
+ * Unlike stacking click and drag recognizers, a completed move can never open the palette.
+ */
+@Composable
+private fun MovablePuck(
+    onTap: () -> Unit, onMove: (Offset) -> Unit, onMoveEnd: () -> Unit, content: @Composable () -> Unit,
+) {
+    var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val tap by rememberUpdatedState(onTap)
+    val move by rememberUpdatedState(onMove)
+    val finish by rememberUpdatedState(onMoveEnd)
+    val label = "Open quick writing palette; drag to move"
+    Box(
+        Modifier.hoverName(label).size(BarButtonSize).clip(CircleShape)
+            .onGloballyPositioned { coordinates = it }
+            .semantics {
+                role = Role.Button
+                contentDescription = label
+                onClick(label = "Open quick writing palette") { tap(); true }
+            }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (down.isConsumed) return@awaitEachGesture
+                    val start = coordinates?.takeIf { it.isAttached }?.localToRoot(down.position)
+                        ?: return@awaitEachGesture
+                    val gesture = FocusPuckDrag(start, viewConfiguration.touchSlop)
+                    down.consume()
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (change.isConsumed || event.changes.any { it.id != down.id && it.pressed }) break
+                            // Use root coordinates, since this widget moves under the pointer.
+                            val point = coordinates?.takeIf { it.isAttached }?.localToRoot(change.position) ?: break
+                            val delta = gesture.step(point)
+                            if (delta != Offset.Zero) move(delta)
+                            change.consume()
+                            if (!change.pressed) {
+                                if (!gesture.moved) tap()
+                                break
+                            }
+                        }
+                    } finally {
+                        if (gesture.moved) finish()
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) { content() }
 }
 
 @Composable
@@ -227,14 +370,16 @@ private fun RadialButton(
 
 @Composable
 private fun MainRing(
-    size: Dp, state: ToolbarState, onSection: (FocusSection) -> Unit,
+    size: Dp, state: ToolbarState, shortcuts: List<FocusPaletteShortcut>, onSection: (FocusSection) -> Unit,
     onSelect: (() -> Unit) -> Unit, onClose: () -> Unit, onRestore: () -> Unit,
 ) {
+    val actions = shortcuts.distinct().map { RingAction.valueOf(it.name) } +
+        listOf(RingAction.RESTORE, RingAction.CLOSE, RingAction.CUSTOMIZE)
     val button = RadialDockGeometry.buttonSize(size.value).dp
     if (RadialDockGeometry.useRing(size.value)) {
         RadialPlate(size) {
-            RingAction.entries.forEachIndexed { index, action ->
-                RingItem(index, RingAction.entries.size, size) {
+            actions.forEachIndexed { index, action ->
+                RingItem(index, actions.size, size) {
                     MainRingButton(action, button, state, onSection, onSelect, onClose, onRestore)
                 }
             }
@@ -248,7 +393,7 @@ private fun MainRing(
         // An unusually small split pane cannot fit a usable ring: retain every shortcut in a scrollable card.
         CompactCard(size) {
             BarPill("Tools / pen styles", Sym.InkPen, "Tools and pen styles", onClick = { onSection(FocusSection.TOOLS) })
-            RingAction.entries.chunked(4).forEach { row ->
+            actions.chunked(4).forEach { row ->
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     row.forEach { MainRingButton(it, 34.dp, state, onSection, onSelect, onClose, onRestore) }
                 }
@@ -270,7 +415,8 @@ private fun MainRingButton(
         else -> true
     }
     val chosen = (action == RingAction.ERASER && state.tool == Tool.ERASER) ||
-        (action == RingAction.HIGHLIGHTER && state.tool == Tool.HIGHLIGHTER)
+        (action == RingAction.HIGHLIGHTER && state.tool == Tool.HIGHLIGHTER) ||
+        (action == RingAction.PEN && state.tool == Tool.PEN)
     val label = when (action) {
         RingAction.COLOUR -> "Ink colour #${hexColour(state.color)}"
         RingAction.SIZE -> if (state.tool == Tool.ERASER) "Eraser size" else "Thickness ${formatWidth(currentPresets(state).current)}"
@@ -286,6 +432,9 @@ private fun MainRingButton(
             RingAction.CLOSE -> onClose()
             RingAction.ERASER -> onSelect { state.onTool(Tool.ERASER) }
             RingAction.HIGHLIGHTER -> onSelect { state.onTool(Tool.HIGHLIGHTER) }
+            RingAction.PEN -> onSelect { state.onTool(Tool.PEN) }
+            RingAction.PEN_STYLES -> onSection(FocusSection.TOOLS)
+            RingAction.CUSTOMIZE -> onSection(FocusSection.CUSTOMIZE)
         }
     }) { tint ->
         when (action) {
@@ -297,7 +446,48 @@ private fun MainRingButton(
             RingAction.CLOSE -> SymIcon(Sym.Close, size = 19.dp, tint = tint)
             RingAction.ERASER -> QuickToolGlyph(Tool.ERASER, state, tint)
             RingAction.HIGHLIGHTER -> QuickToolGlyph(Tool.HIGHLIGHTER, state, tint)
+            RingAction.PEN -> QuickToolGlyph(Tool.PEN, state, tint)
+            RingAction.PEN_STYLES -> SymIcon(Sym.InkPen, size = 20.dp, tint = tint)
+            RingAction.CUSTOMIZE -> SymIcon(Sym.Tune, size = 20.dp, tint = tint)
         }
+    }
+}
+
+/** Show included shortcuts first, with simple add/remove and explicit ordering controls. */
+@Composable
+private fun CustomizePalette(
+    size: Dp, actions: List<FocusPaletteShortcut>, onBack: () -> Unit,
+    onChange: (List<FocusPaletteShortcut>) -> Unit,
+) {
+    val c = Oi.colors
+    CompactCard(size) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            BarSymChoice(Sym.ArrowBack, "Back to quick palette", false, onBack)
+            Text("Customize quick palette", style = OiType.Button, color = c.text, maxLines = 2)
+        }
+        Text("Add or remove shortcuts and change their order. Restore and Close always stay available.",
+            style = OiType.Meta, color = c.textMuted)
+        for (action in actions + FocusPaletteShortcut.entries.filter { it !in actions }) {
+            val index = actions.indexOf(action)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(action.label, Modifier.weight(1f), style = OiType.Meta, color = c.text)
+                if (index >= 0) {
+                    RadialButton("Move ${action.label} up", 28.dp,
+                        { onChange(FocusPaletteShortcut.move(actions, action, -1)) }, enabled = index > 0) {
+                        SymIcon(Sym.ArrowUpward, size = 15.dp, tint = it)
+                    }
+                    RadialButton("Move ${action.label} down", 28.dp,
+                        { onChange(FocusPaletteShortcut.move(actions, action, 1)) }, enabled = index < actions.lastIndex) {
+                        SymIcon(Sym.ArrowDownward, size = 15.dp, tint = it)
+                    }
+                }
+                RadialButton(if (index >= 0) "Remove ${action.label}" else "Add ${action.label}", 28.dp,
+                    { onChange(FocusPaletteShortcut.toggle(actions, action)) }) {
+                    SymIcon(if (index >= 0) Sym.Close else Sym.Add, size = 17.dp, tint = it)
+                }
+            }
+        }
+        BarPill("Reset", Sym.RestartAlt, "Restore default quick palette", onClick = { onChange(FocusPaletteShortcut.defaults) })
     }
 }
 

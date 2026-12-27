@@ -241,18 +241,20 @@ internal fun IconTile(label: String, selected: Boolean, modifier: Modifier, heig
 
 /** Three width presets as tiles ("0.8 pt  1.35 pt  2.2 pt"). */
 @Composable
-internal fun PresetRow(labels: List<String>, selected: Int, onPick: (Int) -> Unit) {
+internal fun PresetRow(kind: WidthKind, presets: WidthPresets, onChange: (WidthPresets) -> Unit) {
     val c = Oi.colors
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        labels.forEachIndexed { i, l ->
-            val on = i == selected
+        presets.values.forEachIndexed { i, width ->
+            val on = i == presets.shown
             val shape = RoundedCornerShape(12.dp)
-            Box(
+            ScrubbableWidthValue(
+                kind, width,
                 Modifier.weight(1f).height(32.dp).clip(shape).background(if (on) c.primarySoft else c.field)
-                    .then(if (on) Modifier.border(1.dp, c.primary, shape) else Modifier)
-                    .clickable { onPick(i) },
-                contentAlignment = Alignment.Center,
-            ) { Text(l, style = if (on) SmallStrong else SmallStyle, color = if (on) c.onPrimarySoft else c.textMuted) }
+                    .then(if (on) Modifier.border(1.dp, c.primary, shape) else Modifier),
+                style = if (on) SmallStrong else SmallStyle, color = if (on) c.onPrimarySoft else c.textMuted,
+                onTap = { onChange(presets.pick(i)) }, tapLabel = "Select width",
+                onWidth = { onChange(presets.pick(i).withCurrent(it)) },
+            )
         }
     }
 }
@@ -400,13 +402,21 @@ internal fun WidthBlock(label: String, kind: WidthKind, presets: WidthPresets, s
     fun snap(v: Float) = ((v / kind.step).roundToInt() * kind.step).coerceIn(kind.min, kind.max)
     fun down() = ((ceil(width / kind.step - 0.01f) - 1) * kind.step).coerceIn(kind.min, kind.max)
     fun up() = ((floor(width / kind.step + 0.01f) + 1) * kind.step).coerceIn(kind.min, kind.max)
-    LabelValueRow(label, "${formatPt(width)} pt")
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        CardLabel(label, Modifier.weight(1f))
+        ScrubbableWidthValue(
+            kind, width,
+            Modifier.height(26.dp).clip(RoundedCornerShape(13.dp)).background(Oi.colors.field).padding(horizontal = 10.dp),
+            style = SmallStrong, color = Oi.colors.text,
+            onWidth = { onChange(presets.withCurrent(it)) },
+        )
+    }
     StepSlider(
         position, { onChange(presets.withCurrent(snap(kind.min + range * it * it))) },
         onMinus = { onChange(presets.withCurrent(down())) }, onPlus = { onChange(presets.withCurrent(up())) },
         minusEnabled = width > kind.min, plusEnabled = width < kind.max, minusLabel = "Thinner", plusLabel = "Thicker",
     )
-    if (showPresets) PresetRow(presets.values.map { "${formatPt(it)} pt" }, presets.shown) { onChange(presets.pick(it)) }
+    if (showPresets) PresetRow(kind, presets, onChange)
 }
 
 // ---- Pen ----------------------------------------------------------------------------------------

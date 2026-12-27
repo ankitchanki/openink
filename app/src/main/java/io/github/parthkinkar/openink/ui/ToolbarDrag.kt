@@ -41,6 +41,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -54,10 +55,13 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import io.github.parthkinkar.openink.settings.ToolId
+import io.github.parthkinkar.openink.settings.ToolbarPosition
 import kotlin.math.roundToInt
 
 /** Release, not the hold itself, commits a visibility change. */
@@ -75,6 +79,10 @@ internal class ToolbarDragState {
     var target by mutableStateOf<Rect?>(null)
         private set
     private var origin = Offset.Zero
+    val startPoint: Offset get() = origin
+    /** Root-coordinate rectangle of both the main drawing bar and its optional settings bar. */
+    var dockBounds by mutableStateOf<Rect?>(null)
+        private set
     private var moved = false
     private var minimumMovement = 0f
 
@@ -87,6 +95,10 @@ internal class ToolbarDragState {
         minimumMovement = touchSlop
         tool = id
         return true
+    }
+
+    fun updateDockBounds(bounds: Rect) {
+        dockBounds = bounds.takeIf { it.width > 0f && it.height > 0f }
     }
 
     fun updateTarget(bounds: Rect) {
@@ -202,38 +214,94 @@ internal fun DragHideToolButton(
 }
 
 /**
- * Root-level visual feedback, with no touch interception. The tool ghost follows the pointer; the
- * actual bin bounds (including animation) are measured in the same root coordinate system.
+ * Keep the bin one small gap into the canvas from the actual combined toolbar bounds. On the
+ * parallel axis it is centered near the held tool, not the screen center and not the moving pen.
+ * All rectangle/point inputs here use the overlay's local coordinate system.
+ */
+internal object ToolbarDropPlacement {
+    fun position(
+        toolbar: ToolbarPosition, dock: Rect?, held: Offset, viewport: IntSize,
+        target: IntSize, gap: Int, margin: Int, fallbackInset: Int,
+    ): IntOffset {
+        val desiredX = when (toolbar) {
+            ToolbarPosition.TOP, ToolbarPosition.BOTTOM -> held.x - target.width / 2f
+            ToolbarPosition.LEFT -> (dock?.right ?: fallbackInset.toFloat()) + gap
+            ToolbarPosition.RIGHT -> (dock?.left ?: (viewport.width - fallbackInset).toFloat()) - gap - target.width
+        }
+        val desiredY = when (toolbar) {
+            ToolbarPosition.TOP -> (dock?.bottom ?: fallbackInset.toFloat()) + gap
+            ToolbarPosition.BOTTOM -> (dock?.top ?: (viewport.height - fallbackInset).toFloat()) - gap - target.height
+            ToolbarPosition.LEFT, ToolbarPosition.RIGHT -> held.y - target.height / 2f
+        }
+        val maxX = (viewport.width - target.width).coerceAtLeast(0)
+        val maxY = (viewport.height - target.height).coerceAtLeast(0)
+        val minX = margin.coerceIn(0, maxX)
+        val minY = margin.coerceIn(0, maxY)
+        return IntOffset(
+            desiredX.roundToInt().coerceIn(minX, (maxX - margin).coerceAtLeast(minX)),
+            desiredY.roundToInt().coerceIn(minY, (maxY - margin).coerceAtLeast(minY)),
+        )
+    }
+}
+
+/**
+ * Root-level visual feedback, with no touch interception. The target is measured and placed
+ * directly beside the actual toolbar; its hit rectangle and pointer both use root coordinates.
  */
 @Composable
-internal fun ToolbarToolDropOverlay(drag: ToolbarDragState, state: ToolbarState, bottomPadding: Dp) {
+internal fun ToolbarToolDropOverlay(
+    drag: ToolbarDragState, state: ToolbarState, toolbar: ToolbarPosition, fallbackInset: Dp,
+) {
     val c = Oi.colors
     var rootOrigin by remember { mutableStateOf(Offset.Zero) }
-    val radius = with(LocalDensity.current) { 24.dp.toPx() }
+    val density = LocalDensity.current
+    val radius = with(density) { 24.dp.toPx() }
+    val gap = with(density) { 10.dp.roundToPx() }
+    val margin = with(density) { 8.dp.roundToPx() }
+    val fallback = with(density) { fallbackInset.roundToPx() }
     val over = drag.tool != null && drag.target?.contains(drag.pointer) == true
     val emphasis by animateFloatAsState(if (over) 1.12f else 1f, tween(100), label = "drop emphasis")
     val targetColor by animateColorAsState(if (over) c.danger else c.outline, tween(100), label = "drop target")
     Box(Modifier.fillMaxSize().onGloballyPositioned { rootOrigin = it.positionInRoot() }) {
-        AnimatedVisibility(
-            visible = drag.tool != null,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = bottomPadding),
-            enter = fadeIn(tween(120)) + scaleIn(tween(120), initialScale = 0.84f),
-            exit = fadeOut(tween(90)) + scaleOut(tween(90), targetScale = 0.9f),
-        ) {
-            // Keep the measured root bounds stable while the inner icon gives hover feedback.
-            Row(
-                Modifier.onGloballyPositioned { drag.updateTarget(it.boundsInRoot()) }
-                    .shadow(12.dp, RoundedCornerShape(28.dp))
-                    .clip(RoundedCornerShape(28.dp)).background(c.card)
-                    .border(2.dp, targetColor, RoundedCornerShape(28.dp))
-                    .padding(horizontal = 18.dp, vertical = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(Modifier.size(32.dp).graphicsLayer { scaleX = emphasis; scaleY = emphasis }, contentAlignment = Alignment.Center) {
-                    SymIcon(Sym.Delete, size = 28.dp, tint = if (over) c.danger else c.textMuted, contentDescription = "Hide tool drop target")
+        Layout(
+            modifier = Modifier.fillMaxSize(),
+            content = {
+                AnimatedVisibility(
+                    visible = drag.tool != null,
+                    enter = fadeIn(tween(120)) + scaleIn(tween(120), initialScale = 0.84f),
+                    exit = fadeOut(tween(90)) + scaleOut(tween(90), targetScale = 0.9f),
+                ) {
+                    Row(
+                        Modifier.onGloballyPositioned { drag.updateTarget(it.boundsInRoot()) }
+                            .shadow(12.dp, RoundedCornerShape(28.dp))
+                            .clip(RoundedCornerShape(28.dp)).background(c.card)
+                            .border(2.dp, targetColor, RoundedCornerShape(28.dp))
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.size(32.dp).graphicsLayer { scaleX = emphasis; scaleY = emphasis }, contentAlignment = Alignment.Center) {
+                            SymIcon(Sym.Delete, size = 28.dp, tint = if (over) c.danger else c.textMuted, contentDescription = "Hide tool drop target")
+                        }
+                        Text(if (over) "Release to hide" else "Drop to hide", style = OiType.Button, color = if (over) c.danger else c.text)
+                    }
                 }
-                Text(if (over) "Release to hide" else "Drop to hide", style = OiType.Button, color = if (over) c.danger else c.text)
+            },
+        ) { measurables, constraints ->
+            val width = constraints.maxWidth
+            val height = constraints.maxHeight
+            val child = measurables.firstOrNull()?.measure(Constraints(
+                maxWidth = (width - 2 * margin).coerceAtLeast(0),
+                maxHeight = (height - 2 * margin).coerceAtLeast(0),
+            ))
+            val localDock = drag.dockBounds?.let { bounds ->
+                Rect(bounds.left - rootOrigin.x, bounds.top - rootOrigin.y,
+                    bounds.right - rootOrigin.x, bounds.bottom - rootOrigin.y)
             }
+            val at = child?.let {
+                ToolbarDropPlacement.position(toolbar, localDock, drag.startPoint - rootOrigin,
+                    IntSize(width, height), IntSize(it.width, it.height), gap, margin, fallback)
+            }
+            layout(width, height) { if (child != null && at != null) child.place(at.x, at.y) }
         }
         drag.tool?.let { tool ->
             Box(

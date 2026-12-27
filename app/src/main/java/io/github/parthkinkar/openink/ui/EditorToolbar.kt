@@ -924,12 +924,39 @@ internal fun Toolbar(
     }
 }
 
+/** A small patterned tape strip, not an eye/visibility icon. */
+@Composable
+private fun RecallTapeGlyph(outline: Color, fill: Color) {
+    Canvas(Modifier.size(23.dp)) {
+        val w = size.width
+        val h = size.height
+        val tape = androidx.compose.ui.graphics.Path().apply {
+            moveTo(w * .08f, h * .25f); lineTo(w * .22f, h * .33f)
+            lineTo(w * .36f, h * .25f); lineTo(w * .50f, h * .33f)
+            lineTo(w * .64f, h * .25f); lineTo(w * .78f, h * .33f)
+            lineTo(w * .92f, h * .25f); lineTo(w * .92f, h * .75f)
+            lineTo(w * .78f, h * .67f); lineTo(w * .64f, h * .75f)
+            lineTo(w * .50f, h * .67f); lineTo(w * .36f, h * .75f)
+            lineTo(w * .22f, h * .67f); lineTo(w * .08f, h * .75f); close()
+        }
+        drawPath(tape, fill)
+        drawPath(tape, outline, style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.3.dp.toPx()))
+        for (x in listOf(.26f, .50f, .74f)) {
+            val cx = w * x
+            val cy = h * .50f
+            val d = w * .065f
+            drawLine(outline, androidx.compose.ui.geometry.Offset(cx - d, cy), androidx.compose.ui.geometry.Offset(cx + d, cy), 1.dp.toPx())
+            drawLine(outline, androidx.compose.ui.geometry.Offset(cx, cy - d), androidx.compose.ui.geometry.Offset(cx, cy + d), 1.dp.toPx())
+        }
+    }
+}
+
 /** A tool's toolbar icon; [outline] is its line colour. */
 @Composable
 internal fun ToolbarState.ToolGlyph(id: ToolId, outline: Color) {
     when (id) {
         ToolId.PEN -> PenTypeIcon(penType, outline, color.inkAt(night))
-        ToolId.TAPE -> SymIcon(Sym.VisibilityOff, size = 21.dp, tint = outline)
+        ToolId.TAPE -> RecallTapeGlyph(outline, Color(tape.opaqueArgb))
         ToolId.HIGHLIGHTER -> HighlighterIcon(outline, color.inkAt(night))
         ToolId.ERASER -> EraserIcon(outline, accent = Color(0xFFF08CA0))
         ToolId.LASSO -> LassoIcon(outline)
@@ -1102,16 +1129,29 @@ private fun CurrentToolOptions(state: ToolbarState, vertical: Boolean) = with(st
                     }
                 }
                 Tool.TAPE -> {
-                    BarSegmented(TapeEdge.entries.map { it.label }, tape.edge.ordinal, vertical) { edge ->
-                        onTape(tape.copy(edge = TapeEdge.entries[edge]))
-                    }
+                    BarPill(if (vertical) null else "−", if (vertical) Sym.Remove else null, "Decrease tape thickness", enabled = tape.thickness > 8f, onClick = {
+                        onTape(tape.copy(thicknessPt = (tape.thickness - 2f).coerceAtLeast(8f)))
+                    })
+                    Text("${tape.thickness.toInt()} pt", style = OiType.Meta, color = Oi.colors.text)
+                    BarPill(if (vertical) null else "+", if (vertical) Sym.Add else null, "Increase tape thickness", enabled = tape.thickness < 48f, onClick = {
+                        onTape(tape.copy(thicknessPt = (tape.thickness + 2f).coerceAtMost(48f)))
+                    })
                     BarDivider(vertical)
                     val swatches = listOf(0xFFF2C94C, 0xFFF08CA0, 0xFF92C9F4, 0xFF8ED1A6, 0xFF1B1B1F).map { it.toInt() }
                     swatches.forEach { argb -> ColorDot(Color(argb), tape.opaqueArgb == argb) { onTape(tape.copy(argb = argb)) } }
                     ColorWheelButton(current, custom = tape.opaqueArgb !in swatches) { pickingColor = true }
                     BarDivider(vertical)
                     tune("Recall tape", Sym.VisibilityOff) {
-                        Text("Drag to cover an answer with opaque tape. Hover with the S Pen to peek; move away to cover again. Tap with the Tape tool to leave it revealed or covered. Hold a tape to select only the cover and delete or move it. Answers remain in the notebook.", color = Oi.colors.text, style = OiType.Body)
+                        Text("Straight patterned tape · ${tape.thickness.toInt()} pt", color = Oi.colors.text, style = OiType.LabelStrong)
+                        StepSlider(
+                            fraction = (tape.thickness - 8f) / 40f,
+                            onChange = { onTape(tape.copy(thicknessPt = 8f + it * 40f)) },
+                            onMinus = { onTape(tape.copy(thicknessPt = (tape.thickness - 2f).coerceAtLeast(8f))) },
+                            onPlus = { onTape(tape.copy(thicknessPt = (tape.thickness + 2f).coerceAtMost(48f))) },
+                            minusEnabled = tape.thickness > 8f, plusEnabled = tape.thickness < 48f,
+                            minusLabel = "Thinner tape", plusLabel = "Thicker tape",
+                        )
+                        Text("Swipe across one line to cover the answer with a straight strip. Hover or tap to reveal it through translucent tape. Tap with Eraser, or hold the S Pen button and touch the tape, to remove only the entire strip. The answer stays safe.", color = Oi.colors.text, style = OiType.Body)
                         Text("Visual study cover, not secure redaction. Exported pages show tape closed.", color = Oi.colors.textMuted, style = OiType.Meta)
                     }
                 }

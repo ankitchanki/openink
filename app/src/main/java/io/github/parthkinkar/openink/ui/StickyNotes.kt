@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.FormatAlignLeft
@@ -40,6 +42,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -78,6 +81,7 @@ import androidx.compose.ui.unit.dp
 import io.github.parthkinkar.openink.canvas.ElementPainter
 import io.github.parthkinkar.openink.canvas.InkSurfaceView
 import io.github.parthkinkar.openink.canvas.StickyMeasure
+import io.github.parthkinkar.openink.canvas.StickyControls
 import io.github.parthkinkar.openink.model.StickyElement
 import kotlin.math.roundToInt
 
@@ -136,7 +140,7 @@ data class StickyEditing(val element: StickyElement, val regionKey: String?, val
 
 /** The live text field over the note on the page, at the page's zoom; the note grows with its text. */
 @Composable
-fun StickyEditOverlay(
+internal fun StickyEditOverlay(
     surface: InkSurfaceView,
     editing: StickyEditing,
     value: TextFieldValue,
@@ -148,6 +152,10 @@ fun StickyEditOverlay(
     onMove: (dx: Float, dy: Float) -> Unit,
     onMoveEnd: () -> Unit,
     onMoveCancel: () -> Unit,
+    onResizeStart: (StickyControls.Edge) -> Unit,
+    onResize: (dx: Float, dy: Float) -> Unit,
+    onResizeEnd: () -> Unit,
+    onResizeCancel: () -> Unit,
 ) {
     val e = editing.element
     val density = LocalDensity.current
@@ -163,7 +171,8 @@ fun StickyEditOverlay(
     val controlWidth = with(density) { 132.dp.toPx() }
     val controlHeight = with(density) { 44.dp.toPx() }
     val headerLeft = (left + e.width * scale - controlWidth).coerceIn(0f, (surface.width - controlWidth).coerceAtLeast(0f))
-    val headerTop = (if (top >= controlHeight) top - controlHeight else top)
+    val edgeClearance = with(density) { 16.dp.toPx() }
+    val headerTop = (if (top >= controlHeight + edgeClearance) top - controlHeight - edgeClearance else top + edgeClearance)
         .coerceIn(0f, (surface.height - controlHeight).coerceAtLeast(0f))
     val headerOnPaper = headerTop + controlHeight > top + 1f
     val style = TextStyle(
@@ -185,8 +194,8 @@ fun StickyEditOverlay(
         Modifier
             .offset { IntOffset(left.roundToInt(), top.roundToInt()) }
             .width(with(density) { (e.width * scale).toDp() })
-            .heightIn(min = with(density) { (e.baseHeight * scale).toDp() })
-            .graphicsLayer { rotationZ = e.rotation; transformOrigin = TransformOrigin(0.5f, 0f) }
+            .heightIn(min = with(density) { (e.height * scale).toDp() })
+            .graphicsLayer { rotationZ = e.rotation; transformOrigin = TransformOrigin.Center }
             .background(Color(e.fillArgb).fillAt(night))
             .border(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f))
             // Tapping the blank body of this note is not an outside-canvas dismissal.
@@ -204,58 +213,133 @@ fun StickyEditOverlay(
             textStyle = style,
             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
             modifier = Modifier.fillMaxWidth()
-                .padding(top = if (headerOnPaper) 44.dp else 0.dp)
+                .padding(top = if (headerOnPaper) 60.dp else 0.dp)
                 .focusRequester(focus),
         )
     }
 
-    val latestMove by rememberUpdatedState(onMove)
-    val latestStart by rememberUpdatedState(onMoveStart)
-    val latestEnd by rememberUpdatedState(onMoveEnd)
-    val latestCancel by rememberUpdatedState(onMoveCancel)
-    val currentScale by rememberUpdatedState(scale)
-    var handleCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val c = Oi.colors
     Row(
         Modifier.offset { IntOffset(headerLeft.roundToInt(), headerTop.roundToInt()) }
             .width(132.dp).height(44.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(22.dp))
             .background(c.field)
-            .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f), RoundedCornerShape(10.dp)),
+            .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f), RoundedCornerShape(22.dp)),
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            Modifier.size(40.dp)
-                .hoverName("Move sticky note")
-                .onGloballyPositioned { handleCoordinates = it }
-                .pointerInput(e.id) {
-                    var lastRoot: Offset? = null
-                    fun root(point: Offset): Offset? = handleCoordinates?.takeIf { it.isAttached }?.localToRoot(point)
-                    detectDragGestures(
-                        onDragStart = { point -> lastRoot = root(point); latestStart() },
-                        onDragEnd = { lastRoot = null; latestEnd() },
-                        onDragCancel = { lastRoot = null; latestCancel() },
-                    ) { change, drag ->
-                        val now = root(change.position)
-                        val last = lastRoot
-                        // The header itself moves during the gesture. Root coordinates avoid
-                        // feeding the header's layout movement back as pen motion.
-                        val delta = if (now != null && last != null) now - last else drag
-                        lastRoot = now
-                        val px = currentScale
-                        if (px > 0f) latestMove(delta.x / px, delta.y / px)
-                        change.consume()
-                    }
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            SymIcon(Sym.DragIndicator, tint = c.textMuted, size = 22.dp, contentDescription = "Move sticky note")
-        }
+        StickyEditorDragTarget(
+            Modifier.size(40.dp).clip(CircleShape).background(c.field),
+            e.id, scale, "Move sticky note", onMoveStart, onMove, onMoveEnd, onMoveCancel,
+        ) { SymIcon(Sym.DragIndicator, tint = c.textMuted, size = 22.dp, contentDescription = "Move sticky note") }
         OiIconButton(Sym.Remove, "Fold sticky note", onFold, size = 40.dp, iconSize = 22.dp)
         OiIconButton(Sym.Close, "Delete sticky note", onDelete, size = 40.dp, iconSize = 22.dp)
     }
+
+    // The grips track the actual rotated paper edges; motion is measured in root coordinates.
+    val a = Math.toRadians(e.rotation.toDouble())
+    val ux = -kotlin.math.sin(a).toFloat()
+    val uy = kotlin.math.cos(a).toFloat()
+    val gripWidth = with(density) { 48.dp.toPx() }
+    val gripHeight = with(density) { 24.dp.toPx() }
+    for (edge in StickyControls.Edge.entries) {
+        val sign = if (edge == StickyControls.Edge.TOP) -1 else 1
+        val gx = surface.screenX(e.cx + ux * e.height / 2 * sign) - gripWidth / 2
+        val gy = surface.screenY(e.cy + uy * e.height / 2 * sign) - gripHeight / 2
+        val label = if (edge == StickyControls.Edge.TOP) "Resize sticky note from top" else "Resize sticky note from bottom"
+        StickyEditorDragTarget(
+            Modifier.offset { IntOffset(gx.roundToInt(), gy.roundToInt()) }.size(width = 48.dp, height = 24.dp),
+            "${e.id}:${edge.name}", scale, label, { onResizeStart(edge) }, onResize, onResizeEnd, onResizeCancel,
+        ) {
+            Box(Modifier.size(width = 32.dp, height = 12.dp)
+                .graphicsLayer { rotationZ = e.rotation }
+                .clip(RoundedCornerShape(6.dp)).background(c.field)
+                .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = .72f), RoundedCornerShape(6.dp)),
+                contentAlignment = Alignment.Center) {
+                Box(Modifier.size(width = 19.dp, height = 3.dp).clip(CircleShape).background(c.textMuted))
+            }
+        }
+    }
 }
+
+/** Fixed target with stable root coordinates while the underlying note changes position/size. */
+@Composable
+private fun StickyEditorDragTarget(
+    modifier: Modifier, id: String, scale: Float, label: String,
+    onStart: () -> Unit, onDrag: (Float, Float) -> Unit, onEnd: () -> Unit, onCancel: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val latestDrag by rememberUpdatedState(onDrag)
+    val latestStart by rememberUpdatedState(onStart)
+    val latestEnd by rememberUpdatedState(onEnd)
+    val latestCancel by rememberUpdatedState(onCancel)
+    val currentScale by rememberUpdatedState(scale)
+    var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    Box(modifier.hoverName(label).onGloballyPositioned { coordinates = it }.pointerInput(id) {
+        var lastRoot: Offset? = null
+        fun root(point: Offset): Offset? = coordinates?.takeIf { it.isAttached }?.localToRoot(point)
+        detectDragGestures(
+            onDragStart = { point -> lastRoot = root(point); latestStart() },
+            onDragEnd = { lastRoot = null; latestEnd() },
+            onDragCancel = { lastRoot = null; latestCancel() },
+        ) { change, drag ->
+            val now = root(change.position)
+            val last = lastRoot
+            val delta = if (now != null && last != null) now - last else drag
+            lastRoot = now
+            val px = currentScale
+            if (px > 0f) latestDrag(delta.x / px, delta.y / px)
+            change.consume()
+        }
+    }, contentAlignment = Alignment.Center) { content() }
+}
+
+/** Small nonmodal confirmation, positioned near the note and clipped by its own pane. */
+@Composable
+internal fun StickyDeletePrompt(
+    surface: InkSurfaceView, note: StickyElement, draft: Boolean, viewportTick: Int,
+    onConfirm: () -> Unit, onDismiss: () -> Unit,
+) {
+    viewportTick.let { }
+    val density = LocalDensity.current
+    val c = Oi.colors
+    val scale = surface.pxPerPt
+    val a = Math.toRadians(note.rotation.toDouble())
+    val halfW = (note.width * kotlin.math.abs(kotlin.math.cos(a)).toFloat() + note.height * kotlin.math.abs(kotlin.math.sin(a)).toFloat()) / 2f
+    val halfH = (note.width * kotlin.math.abs(kotlin.math.sin(a)).toFloat() + note.height * kotlin.math.abs(kotlin.math.cos(a)).toFloat()) / 2f
+    val left = surface.screenX(note.cx - halfW)
+    val right = surface.screenX(note.cx + halfW)
+    val top = surface.screenY(note.cy - halfH)
+    val bottom = surface.screenY(note.cy + halfH)
+    val width = with(density) { minOf(228.dp.toPx(), surface.width.toFloat().coerceAtLeast(1f)) }
+    val height = with(density) { 100.dp.toPx() }
+    val gap = with(density) { 8.dp.toPx() }
+    val x = when {
+        right + gap + width <= surface.width -> right + gap
+        left - gap - width >= 0f -> left - gap - width
+        else -> right - width
+    }.coerceIn(0f, (surface.width - width).coerceAtLeast(0f))
+    val y = when {
+        top + height <= surface.height && (right + gap + width <= surface.width || left - gap - width >= 0f) -> top
+        top - gap - height >= 0f -> top - gap - height
+        bottom + gap + height <= surface.height -> bottom + gap
+        else -> top
+    }.coerceIn(0f, (surface.height - height).coerceAtLeast(0f))
+    Column(
+        Modifier.offset { IntOffset(x.roundToInt(), y.roundToInt()) }
+            .width(with(density) { width.toDp() }).clip(RoundedCornerShape(12.dp)).background(c.field)
+            .border(1.dp, c.textMuted.copy(alpha = .45f), RoundedCornerShape(12.dp))
+            .clickable { } // consume taps within the card, not the canvas behind it
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+    ) {
+        Text(if (draft) "Discard sticky note?" else "Delete sticky note?", color = c.text, style = MaterialTheme.typography.titleSmall)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+            TextButton(onClick = onConfirm) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+        }
+    }
+}
+
 
 /** The sticky tool's bar: recent fills, more colours, text colour, size, bold / italic, alignment. */
 @Composable

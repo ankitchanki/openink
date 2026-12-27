@@ -19,6 +19,25 @@ class SecondaryScrubTest {
         assertEquals(0, SecondaryScrub.steps(28f, 0f))
     }
 
+    @Test fun dominantWidthTravelSupportsAllFourDirections() {
+        assertEquals(20f, SecondaryScrub.widthDelta(20f, 3f), 0f)
+        assertEquals(20f, SecondaryScrub.widthDelta(3f, -20f), 0f)
+        assertEquals(-20f, SecondaryScrub.widthDelta(-20f, 3f), 0f)
+        assertEquals(-20f, SecondaryScrub.widthDelta(-3f, 20f), 0f)
+        assertEquals(0f, SecondaryScrub.widthDelta(Float.NaN, 2f), 0f)
+    }
+
+    @Test fun widthTravelReversalAndClampingMatchNumericStep() {
+        fun value(dx: Float, dy: Float) = SecondaryScrub.width(
+            1.1f, SecondaryScrub.steps(SecondaryScrub.widthDelta(dx, dy), 8f), .1f, 20f, .1f,
+        )
+        assertEquals(1.3f, value(1f, -16f), .0001f)
+        assertEquals(.9f, value(-16f, 2f), .0001f)
+        assertEquals(1.1f, value(0f, 0f), .0001f)
+        assertEquals(20f, value(1f, -2000f), .0001f)
+        assertEquals(.1f, value(0f, 2000f), .0001f)
+    }
+
     @Test fun penIndexClampsAtEndsRatherThanWrapping() {
         assertEquals(0, SecondaryScrub.index(1, -100, 4))
         assertEquals(3, SecondaryScrub.index(1, 100, 4))

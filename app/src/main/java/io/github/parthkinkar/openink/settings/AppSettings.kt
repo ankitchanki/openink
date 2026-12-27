@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -86,6 +87,11 @@ data class AppSettings(
     val toolbarPosition: ToolbarPosition = ToolbarPosition.TOP,
     /** Replace the writing tool bars with a small quick dock (opt-in). */
     val writingFocus: Boolean = false,
+    /** Collapsed writing-focus puck as fractions of its usable travel; resilient to rotation. */
+    val writingFocusPuckX: Float = 1f,
+    val writingFocusPuckY: Float = 0.5f,
+    /** The optional shortcuts on the radial writing palette, in user order. */
+    val writingFocusShortcuts: List<FocusPaletteShortcut> = FocusPaletteShortcut.defaults,
     /** Every tool, in the user's order. Tools added in a later app version are appended. */
     val toolOrder: List<ToolId> = ToolId.entries,
     val hiddenTools: Set<ToolId> = emptySet(),
@@ -199,6 +205,9 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
     private val keyTheme = stringPreferencesKey("theme")
     private val keyToolbar = stringPreferencesKey("toolbar_position")
     private val keyWritingFocus = booleanPreferencesKey("writing_focus_dock")
+    private val keyWritingFocusPuckX = floatPreferencesKey("writing_focus_puck_x")
+    private val keyWritingFocusPuckY = floatPreferencesKey("writing_focus_puck_y")
+    private val keyWritingFocusShortcuts = stringPreferencesKey("writing_focus_shortcuts")
     private val keyOrder = stringPreferencesKey("tool_order")
     private val keyHidden = stringPreferencesKey("hidden_tools")
     private val keyRightToolbarPins = stringPreferencesKey("right_toolbar_pins")
@@ -273,6 +282,9 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
             theme = ThemeMode.entries.firstOrNull { it.name == this[keyTheme] } ?: ThemeMode.SYSTEM,
             toolbarPosition = ToolbarPosition.entries.firstOrNull { it.name == this[keyToolbar] } ?: ToolbarPosition.TOP,
             writingFocus = this[keyWritingFocus] ?: false,
+            writingFocusPuckX = this[keyWritingFocusPuckX]?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 1f,
+            writingFocusPuckY = this[keyWritingFocusPuckY]?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0.5f,
+            writingFocusShortcuts = FocusPaletteShortcut.decode(this[keyWritingFocusShortcuts]),
             toolOrder = order,
             hiddenTools = this[keyHidden].orEmpty().split(',')
                 .mapNotNull { name -> ToolId.entries.firstOrNull { it.name == name } }.toSet(),
@@ -388,6 +400,14 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
 
     fun setToolbarPosition(position: ToolbarPosition) = save { it[keyToolbar] = position.name }
     fun setWritingFocus(enabled: Boolean) = save { it[keyWritingFocus] = enabled }
+    /** Save once when the user finishes moving the puck, not for every motion sample. */
+    fun setWritingFocusPuckPosition(x: Float, y: Float) = save {
+        it[keyWritingFocusPuckX] = x.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 1f
+        it[keyWritingFocusPuckY] = y.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0.5f
+    }
+    fun setWritingFocusShortcuts(actions: List<FocusPaletteShortcut>) =
+        save { it[keyWritingFocusShortcuts] = FocusPaletteShortcut.encode(actions) }
+
 
     fun setPenOpensLinks(on: Boolean) = save { it[keyPenLinks] = on }
     fun setEraserBackToPen(on: Boolean) = save { it[keyEraserBack] = on }

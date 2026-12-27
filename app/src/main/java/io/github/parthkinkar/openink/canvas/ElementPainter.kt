@@ -130,36 +130,58 @@ object ElementPainter {
         canvas.restoreToCount(save)
     }
 
-    /** Opaque tape face with straight or decorative cut ends. */
+    /** Study tape has visibly different long edges; the centre stays filled and covered. */
     private fun drawRecallTape(canvas: Canvas, box: RectF, tape: RecallTapeElement) {
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = tape.opaqueArgb }
+        val path = Path()
         if (tape.edge == TapeEdge.STRAIGHT) {
-            canvas.drawRect(box, paint)
-            return
-        }
-        val a = minOf(3f, box.width() / 8, box.height() / 5)
-        val n = (box.height() / 6f).toInt().coerceIn(1, 120)
-        val step = box.height() / n
-        val path = Path().apply {
-            moveTo(box.left + a, box.top)
-            lineTo(box.right - a, box.top)
-            fun end(x: Float, outer: Float, start: Float, dy: Float) {
-                for (i in 0 until n) {
-                    val y = start + i * dy
+            path.addRect(box, Path.Direction.CW)
+        } else {
+            val edge = RecallTapeGeometry.decorativeEdge(box.width(), box.height())
+            val a = edge.amplitude
+            val step = box.width() / edge.repeatCount
+            path.moveTo(box.left, box.top)
+            fun longEdge(start: Float, y: Float, dx: Float, inward: Float) {
+                for (i in 0 until edge.repeatCount) {
+                    val x = start + i * dx
                     if (tape.edge == TapeEdge.ZIGZAG) {
-                        lineTo(outer, y + dy / 2)
-                        lineTo(x, y + dy)
+                        path.lineTo(x + dx / 2, y + inward)
+                        path.lineTo(x + dx, y)
                     } else {
-                        quadTo(outer, y + dy / 2, x, y + dy)
+                        // Alternating rounded waves, rather than nearly invisible cut ends.
+                        path.quadTo(x + dx / 2, y + inward * 2, x + dx, y)
                     }
                 }
             }
-            end(box.right - a, box.right, box.top, step)
-            lineTo(box.left + a, box.bottom)
-            end(box.left + a, box.left, box.bottom, -step)
-            close()
+            longEdge(box.left, box.top, step, a)
+            path.lineTo(box.right, box.bottom)
+            longEdge(box.right, box.bottom, -step, -a)
+            path.close()
         }
         canvas.drawPath(path, paint)
+        // Original subtle washi-style plus pattern, clipped to the selected tape shape.
+        val save = canvas.save()
+        canvas.clipPath(path)
+        val rgb = tape.opaqueArgb
+        val brightness = (((rgb shr 16) and 255) * 299 + ((rgb shr 8) and 255) * 587 + (rgb and 255) * 114) / 1000
+        paint.color = if (brightness >= 120) 0x550D2538.toInt() else 0x66FFFFFF
+        paint.strokeWidth = 0.8f
+        paint.style = Paint.Style.STROKE
+        paint.strokeCap = Paint.Cap.ROUND
+        val spacing = 11f
+        var y = box.top + spacing / 2
+        var row = 0
+        while (y < box.bottom && row < 150) {
+            var x = box.left + spacing / 2 + if (row % 2 == 0) 0f else spacing / 2
+            var col = 0
+            while (x < box.right && col < 220) {
+                canvas.drawLine(x - 1.5f, y, x + 1.5f, y, paint)
+                canvas.drawLine(x, y - 1.5f, x, y + 1.5f, paint)
+                x += spacing; col++
+            }
+            y += spacing; row++
+        }
+        canvas.restoreToCount(save)
     }
 
     private fun drawBitmapOrPlaceholder(canvas: Canvas, box: RectF, bitmap: Bitmap?) {

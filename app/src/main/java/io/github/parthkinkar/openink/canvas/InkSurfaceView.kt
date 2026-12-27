@@ -5,6 +5,8 @@ import io.github.parthkinkar.openink.audio.InkMark
 import android.os.SystemClock
 import android.animation.ValueAnimator
 import androidx.core.animation.doOnEnd
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import io.github.parthkinkar.openink.storage.ViewStates
 import android.annotation.SuppressLint
 import android.content.Context
@@ -116,11 +118,26 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
 
     // Tape is drawn on top of handwriting, PDF and normal objects. Reveals are view-local only.
     private val recallReveal = RecallTapeReveal()
+    private val recallFade = RecallTapeFade()
+    private var recallFramePending = false
     var recallTapeStyle = RecallTapeStyle()
 
     protected fun drawRecallTapes(canvas: Canvas, elements: List<Element>, night: Boolean) {
-        val covers = elements.filterIsInstance<RecallTapeElement>().filter { !isHidden(it) && !recallReveal.revealed(it.id) }
-        NightMode.drawElements(canvas, covers, night, nightInvertsPictures) { ElementPainter.draw(canvas, it, null) }
+        val covers = elements.filterIsInstance<RecallTapeElement>().filter { !isHidden(it) }
+        val now = android.os.SystemClock.uptimeMillis()
+        NightMode.drawElements(canvas, covers, night, nightInvertsPictures) { element ->
+            val frame = recallFade.frame(element.id, recallReveal.revealed(element.id), now)
+            if (frame.alpha == 255) ElementPainter.draw(canvas, element, null)
+            else {
+                val layer = canvas.saveLayerAlpha(null, frame.alpha)
+                ElementPainter.draw(canvas, element, null)
+                canvas.restoreToCount(layer)
+            }
+            if (frame.animating && !recallFramePending) {
+                recallFramePending = true
+                postOnAnimation { recallFramePending = false; redraw() }
+            }
+        }
     }
 
     private fun recallTapeAt(sx: Float, sy: Float): Pair<String, RecallTapeElement>? {
@@ -150,9 +167,120 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         if (recallReveal.hover(id)) redraw()
     }
 
+    // ---- Pages edge handle. A hover exposes the handle, and only a deliberate pen drag opens it. ----
+
+    private data class PagesEdgeConfig(val onRight: Boolean, val clearTopDp: Float, val clearBottomDp: Float)
+    private val pagesEdgeDrag = PagesEdgeDrag()
+    private var pagesEdgeConfig: PagesEdgeConfig? = null
+    var onPagesEdgeOpen: () -> Unit = {}
+
+    fun setPagesEdgeNavigation(enabled: Boolean, onRight: Boolean = false, clearTopDp: Float = 0f, clearBottomDp: Float = 0f) {
+        val next = if (enabled) PagesEdgeConfig(onRight, clearTopDp, clearBottomDp) else null
+        if (pagesEdgeConfig == next) return
+        pagesEdgeConfig = next
+        pagesEdgeDrag.invalidate()
+        redraw()
+    }
+
+    private fun pagesEdgeLayout(): PagesEdgeLayout? {
+        val config = pagesEdgeConfig ?: return null
+        val insets = ViewCompat.getRootWindowInsets(this)?.getInsets(WindowInsetsCompat.Type.systemGestures())
+        val edge = if (config.onRight) insets?.right ?: 0 else insets?.left ?: 0
+        return PagesEdgeLayout(width / density, height / density, edge / density, config.clearTopDp, config.clearBottomDp, config.onRight)
+    }
+
+    private fun pagesEdgeButtons(event: MotionEvent): Boolean =
+        (event.buttonState and (MotionEvent.BUTTON_STYLUS_PRIMARY or MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0
+
+    private fun watchPagesEdgeHover(event: MotionEvent) {
+        val layout = pagesEdgeLayout()
+        val changed = if (layout == null || mode != Mode.IDLE || pagesEdgeButtons(event)) pagesEdgeDrag.clearHover()
+        else when (event.actionMasked) {
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE ->
+                if (event.pointerCount > 0 && event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) {
+                    pagesEdgeDrag.hover(layout, event.x / density, event.y / density, startsInGutter(toDocX(event.x), toDocY(event.y), 0f))
+                } else pagesEdgeDrag.clearHover()
+            MotionEvent.ACTION_HOVER_EXIT -> pagesEdgeDrag.hoverExit(event.eventTime)
+            else -> pagesEdgeDrag.clearHover()
+        }
+        if (changed) redraw()
+    }
+
+    private fun handlePagesEdgeTouch(event: MotionEvent): Boolean {
+        if (pagesEdgeDrag.dragging) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
+                    pagesEdgeDrag.invalidate()
+                    redraw()
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    pagesEdgeDrag.reset()
+                    redraw()
+                }
+                MotionEvent.ACTION_UP -> {
+                    val canceled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        (event.flags and MotionEvent.FLAG_CANCELED) != 0
+                    val open = pagesEdgeDrag.finish(event.x / density, event.y / density, event.getPointerId(0), canceled)
+                    redraw()
+                    if (open && pagesEdgeConfig != null) {
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        onPagesEdgeOpen()
+                    }
+                }
+            }
+            return true
+        }
+        if (event.actionMasked != MotionEvent.ACTION_DOWN) return false
+        val wasVisible = pagesEdgeDrag.visible != null
+        val begin = if (pagesEdgeConfig != null && mode == Mode.IDLE && event.pointerCount == 1 && event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS)
+            pagesEdgeDrag.begin(true, pagesEdgeButtons(event), event.x / density, event.y / density, event.eventTime, event.getPointerId(0))
+        else {
+            pagesEdgeDrag.clearHover()
+            false
+        }
+        if (begin) {
+            lastTouchAt = SystemClock.uptimeMillis()
+            recallReveal.hover(null)
+            scroller.forceFinished(true)
+            followAnim?.cancel()
+            removeCallbacks(longPress)
+            onTouched(true)
+        }
+        if (wasVisible || begin) redraw()
+        return begin
+    }
+
+    private fun drawPagesEdgeHandle(canvas: Canvas) {
+        val h = pagesEdgeDrag.visible ?: return
+        val r = RectF(h.left * density, h.top * density, h.right * density, h.bottom * density)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = if (pagesEdgeDrag.dragging) 0xFF4466D9.toInt() else 0xEE292D38.toInt() }
+        canvas.drawRoundRect(r, 12f * density, 12f * density, paint)
+        paint.color = 0xFFF0F3FE.toInt()
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1.7f * density
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeJoin = Paint.Join.ROUND
+        val cx = r.centerX()
+        val cy = r.centerY()
+        // Page outline above a tiny inward-pointing chevron.
+        canvas.drawRoundRect(RectF(cx - 5f * density, cy - 15f * density, cx + 5f * density, cy - 3f * density), density, density, paint)
+        canvas.drawLine(cx - 2.5f * density, cy - 10f * density, cx + 2.5f * density, cy - 10f * density, paint)
+        val dir = if (h.onRight) -1f else 1f
+        canvas.drawPath(Path().apply {
+            moveTo(cx - dir * 2.5f * density, cy + 3f * density)
+            lineTo(cx + dir * 2.5f * density, cy + 8f * density)
+            lineTo(cx - dir * 2.5f * density, cy + 13f * density)
+        }, paint)
+    }
+
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
-        if (!hasWindowFocus && recallReveal.hover(null)) redraw()
+        if (!hasWindowFocus) {
+            stylusToolBadge.clear()
+            pagesEdgeDrag.invalidate()
+            recallReveal.hover(null)
+            redraw()
+        }
     }
 
     // ---- Night mode --------------------------------------------------------------------------
@@ -190,7 +318,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         set(value) {
             if (field == value) return
             field = value
-            if (value) recallReveal.clear()
+            if (value) { recallReveal.clear(); recallFade.clear() }
             clearSelection()
             clearTextSelection()
             redraw()
@@ -230,7 +358,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     var viewOnly: Boolean = false
         set(value) {
             field = value
-            if (value) { clearSelection(); laserLayer.clear() }
+            if (value) { clearSelection(); laserLayer.clear(); stylusToolBadge.clear() }
             rebuildRuler()
         }
 
@@ -428,6 +556,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         val topDocY = (padTop - offsetY) / scale
         val leftDocX = (padLeft - offsetX) / scale
         chrome.set(left, top, right, bottom)
+        stylusToolBadge.clear()
         if (firstLayout) return
         fitScale = computeFitScale(width)
         scale = fitScale * relativeZoom
@@ -462,6 +591,8 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     fun zoomPercent(): Int = (scale / fitScale * 100).roundToInt()
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        stylusToolBadge.clear()
+        pagesEdgeDrag.invalidate()
         sideShift = 0f // the free part of the view changed too
         super.onSizeChanged(w, h, oldw, oldh)
         post { rebuildRuler() }
@@ -646,6 +777,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
             }
             canvas.restoreToCount(saved)
             drawOverlay(canvas)
+            drawPagesEdgeHandle(canvas)
         }
     }
 
@@ -658,6 +790,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     // ---- Low-latency ink ---------------------------------------------------------------------
 
     private val inProgressLayer = InProgressStrokesView(context)
+    private val stylusToolBadge = StylusToolBadge(context)
     private val predictor = MotionEventPredictor.newInstance(this)
     /** Every movement of a live stroke goes through this one. */
     private val pacer = InkPacer(this, inProgressLayer) { predictor.predict() }
@@ -671,6 +804,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     init {
         addView(contentLayer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(inProgressLayer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(stylusToolBadge, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         inProgressLayer.addFinishedStrokesListener(this)
         // Added earlier (see their declarations); the ruler, then the laser, draw on top.
         rulerLayer.bringToFront()
@@ -708,9 +842,11 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        stylusToolBadge.clear()
+        pagesEdgeDrag.reset()
         stickyControl = null
         stickyTouchRemainder = false
-        recallReveal.clear()
+        recallReveal.clear(); recallFade.clear()
         tapeReadingTarget = null
         endStickyPeek()
         pacer.release()
@@ -850,6 +986,13 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     private var velocityTracker: VelocityTracker? = null
     private val scroller = OverScroller(context)
 
+    // Hidden the instant the pen contacts the canvas, including touch consumed by other overlays.
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_POINTER_DOWN ||
+            event.actionMasked == MotionEvent.ACTION_CANCEL) stylusToolBadge.clear()
+        return super.dispatchTouchEvent(event)
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         // A barrel held over paper and then brought into contact must still erase as usual.
@@ -866,6 +1009,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
                 writingFocusBarrel.cancel(primaryStylusButton(event))
             }
         }
+        if (handlePagesEdgeTouch(event)) return true
         // A touch passed down to the canvas while a sticky editor is open is a dismissal,
         // not a new note, pen stroke or scroll. Its entire pointer gesture is consumed.
         if (event.actionMasked == MotionEvent.ACTION_DOWN) stickyEditorDismissTouch = false
@@ -2180,6 +2324,8 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
 
     /** The current erase uses the eraser tool (not the pen's eraser end or side button). */
     private var eraseWithTool = false
+    /** Once a gesture touches tape, further motion cannot erase answers underneath it. */
+    private var eraseTapeOnly = false
 
     /** An eraser-tool swipe ended because the pen or finger lifted (not cancelled by a pinch or palm). */
     var onEraserLifted: () -> Unit = {}
@@ -2196,6 +2342,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         eraseAdded.clear()
         eraseRemovedElements.clear()
         eraseAddedElements.clear()
+        eraseTapeOnly = false
         val x = event.getX(index)
         val y = event.getY(index)
         eraseLastX = toDocX(x)
@@ -2232,16 +2379,30 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     private fun eraseSegment(ax: Float, ay: Float, bx: Float, by: Float) {
         val r = eraserRadiusDp * density / scale
         val regions = regionsIn(minOf(ax, bx) - r, minOf(ay, by) - r, maxOf(ax, bx) + r, maxOf(ay, by) + r)
+        // Find a cover first, before modifying ANY region: even a stroke crossing a page
+        // boundary or touching overlapping elements must not erase the answer below.
+        val tapeHit = regions.asReversed().firstNotNullOfOrNull { region ->
+            RecallTapeGeometry.topmostTouched(
+                region.elements.filterIsInstance<RecallTapeElement>().filterNot { isHidden(it) },
+                ax - region.originX, ay - region.originY, bx - region.originX, by - region.originY, r,
+            )?.let { region to it }
+        }
+        if (tapeHit != null) {
+            val (region, tape) = tapeHit
+            eraseTapeOnly = true
+            region.elements.remove(tape)
+            recallReveal.forget(tape.id)
+            recallFade.forget(tape.id)
+            trackElementChange(region.key, tape, null)
+            markModified(region.key)
+            return
+        }
+        if (eraseTapeOnly) return
         for (region in regions) {
-            // Eraser path in the region's own coordinates.
             val lax = ax - region.originX
             val lay = ay - region.originY
             val lbx = bx - region.originX
             val lby = by - region.originY
-            // Closed recall tape is intentionally not erased with an ink eraser: that could
-            // silently erase the hidden answer as well. Hold the tape in Tape mode to select it.
-            if (region.elements.any { it is RecallTapeElement && !isHidden(it) && !recallReveal.revealed(it.id) &&
-                RecallTapeGeometry.intersectsSwipe(it, lax, lay, lbx, lby, r) }) continue
             var changed = false
             when (eraserMode) {
                 EraserMode.STROKE -> {
@@ -3382,7 +3543,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
             item.stroke?.let { if (region.strokes.remove(it)) changes.remove(item.key, it) }
             item.element?.let {
                 if (region.elements.remove(it)) {
-                    if (it is RecallTapeElement) recallReveal.forget(it.id)
+                    if (it is RecallTapeElement) { recallReveal.forget(it.id); recallFade.forget(it.id) }
                     changes.removeElement(item.key, it)
                 }
             }
@@ -4076,6 +4237,37 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         return moved.copy(cx = moved.cx + ox, cy = moved.cy + oy)
     }
 
+    /** Document-coordinate editing resize; preserve the opposite edge and the text's minimum height. */
+    internal fun resizeStickyDraft(note: StickyElement, key: String?, edge: StickyControls.Edge, dx: Float, dy: Float): StickyElement {
+        val min = stickyMinHeight(note)
+        if (key == null) return StickyControls.resizedNote(note, edge, dx, dy, min, null, null)
+        val (ox, oy) = regionOrigin(key) ?: return note
+        val local = note.copy(cx = note.cx - ox, cy = note.cy - oy)
+        val resized = StickyControls.resizedNote(local, edge, dx, dy, min, regionWidth(key), regionHeight(key))
+        return resized.copy(cx = resized.cx + ox, cy = resized.cy + oy)
+    }
+
+    private fun stickyMinHeight(note: StickyElement) = StickyMeasure.height(note.copy(baseHeight = StickyMeasure.MIN_SIZE))
+
+    private fun stickyResizeAt(sx: Float, sy: Float, slopDp: Float): Triple<String, StickyElement, StickyControls.Edge>? {
+        if (notesHidden || viewOnly) return null
+        val x = toDocX(sx)
+        val y = toDocY(sy)
+        val slop = slopDp * density / scale
+        for (r in regionsIn(x - slop, y - slop, x + slop, y + slop)) {
+            val lx = x - r.originX
+            val ly = y - r.originY
+            if (regionWidth(r.key)?.let { lx !in 0f..it } == true ||
+                regionHeight(r.key)?.let { ly !in 0f..it } == true) continue
+            for (e in r.elements.asReversed()) {
+                if (e !is StickyElement || isHidden(e) || e.id == editingElementId) continue
+                StickyControls.resizeEdgeAt(e, lx, ly, slop)?.let { return Triple(r.key, e, it) }
+                if (StickyControls.contains(e, lx, ly)) return null
+            }
+        }
+        return null
+    }
+
     private fun stickyOpenControlAt(sx: Float, sy: Float, slopDp: Float, delete: Boolean): Pair<String, StickyElement>? {
         if (notesHidden || viewOnly) return null
         val x = toDocX(sx)
@@ -4105,6 +4297,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         val key: String, val note: StickyElement,
         val pointer: Int, val x: Float, val y: Float,
         val scale: Float, val delete: Boolean,
+        val edge: StickyControls.Edge? = null, val minHeight: Float = 0f,
     ) {
         var moved = false
         var preview = note
@@ -4132,19 +4325,23 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
             val stylus = type == MotionEvent.TOOL_TYPE_STYLUS
             if (type == MotionEvent.TOOL_TYPE_ERASER ||
                 (stylus && (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0)) return false
-            // A finger still scrolls in stylus-only mode (its quick tap is handled later).
-            if (!stylus && stylusOnly) return false
+            // Explicit resize grips are usable by fingers even in stylus-only mode;
+            // the rest of the page still scrolls, and a broad resting palm is ignored.
+            if (!stylus && event.touchMajor > PALM_DP * density) return false
             val slop = if (stylus) 3f else 8f
-            val hitDelete = stickyDeleteAt(event.x, event.y, slop)
-            val hitMove = stickyOpenControlAt(event.x, event.y, slop, delete = false)
-            val hit = hitDelete ?: hitMove ?: stickyFoldAt(event.x, event.y, 3f)
+            val hitResize = stickyResizeAt(event.x, event.y, slop)
+            if (!stylus && stylusOnly && hitResize == null) return false
+            val hitDelete = if (hitResize == null) stickyDeleteAt(event.x, event.y, slop) else null
+            val hitMove = if (hitResize == null) stickyOpenControlAt(event.x, event.y, slop, delete = false) else null
+            val hit = hitResize?.let { it.first to it.second } ?: hitDelete ?: hitMove ?: stickyFoldAt(event.x, event.y, 3f)
                 ?.takeIf { stylus && it.second.folded } ?: return false
             // The note may be selected for another tool; this control acts directly on the object.
             scroller.forceFinished(true)
             endPull(release = false)
             endStickyPeek()
             removeCallbacks(longPress)
-            stickyControl = StickyControl(hit.first, hit.second, event.getPointerId(0), event.x, event.y, scale, hitDelete != null)
+            stickyControl = StickyControl(hit.first, hit.second, event.getPointerId(0), event.x, event.y, scale,
+                hitDelete != null, edge = hitResize?.third, minHeight = hitResize?.let { stickyMinHeight(it.second) } ?: 0f)
             return true
         }
         val g = stickyControl
@@ -4159,7 +4356,10 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
             val dy = event.getY(i) - g.y
             if (!g.moved && hypot(dx, dy) > ViewConfiguration.get(context).scaledTouchSlop) g.moved = true
             if (g.moved && !g.delete) {
-                g.preview = StickyControls.movedNote(g.note, dx / g.scale, dy / g.scale, regionWidth(g.key), regionHeight(g.key))
+                val edge = g.edge
+                g.preview = if (edge != null) StickyControls.resizedNote(g.note, edge, dx / g.scale, dy / g.scale,
+                    g.minHeight, regionWidth(g.key), regionHeight(g.key))
+                else StickyControls.movedNote(g.note, dx / g.scale, dy / g.scale, regionWidth(g.key), regionHeight(g.key))
                 redraw()
             }
         }
@@ -4244,9 +4444,30 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     private fun drawSticky(canvas: Canvas, e: StickyElement) {
         if (e.id == foldId) { StickyFold.drawBetween(canvas, e.opened(), foldOpenness); return }
         val drag = stickyControl?.takeIf { !it.delete && it.moved && it.note.id == e.id }
-        val displayed = if (drag != null) e.copy(cx = drag.preview.cx, cy = drag.preview.cy) else e
+        val displayed = if (drag != null) e.copy(cx = drag.preview.cx, cy = drag.preview.cy,
+            height = drag.preview.height, baseHeight = drag.preview.baseHeight) else e
         ElementPainter.draw(canvas, displayed, null)
-        if (!displayed.folded) StickyFold.drawButton(canvas, displayed, showDelete = !viewOnly)
+        if (!displayed.folded) StickyFold.drawButton(canvas, displayed, showDelete = !viewOnly,
+            hovered = hoveredOpenStickyId == displayed.id)
+    }
+
+    /** Open-note hover feedback is immediate and purely visual: no editor/focus/keyboard change. */
+    private var hoveredOpenStickyId: String? = null
+
+    private fun watchOpenStickyHover(event: MotionEvent) {
+        val hovered = if (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT || notesHidden || stickyControl != null) null
+        else {
+            val x = toDocX(event.x)
+            val y = toDocY(event.y)
+            regionsIn(x, y, x, y).asSequence().flatMap { r ->
+                r.elements.asReversed().asSequence().filterIsInstance<StickyElement>()
+                    .filter { !isHidden(it) && it.id != editingElementId && StickyControls.contains(it, x - r.originX, y - r.originY) }
+            }.firstOrNull()?.takeUnless { it.folded }?.id
+        }
+        if (hoveredOpenStickyId != hovered) {
+            hoveredOpenStickyId = hovered
+            redraw()
+        }
     }
 
     /** The folded note the pen hovers over, and whether it's shown yet (after a moment). */
@@ -4701,6 +4922,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
             BarrelHoverAction.PASS -> false
             BarrelHoverAction.CAPTURE -> true
             BarrelHoverAction.OPEN -> {
+                stylusToolBadge.clear()
                 // Same open-only callback and pane-local coordinates as the stationary tap.
                 onWritingFocusTap(event.x, event.y)
                 true
@@ -4721,8 +4943,49 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         return super.dispatchGenericMotionEvent(event)
     }
 
+    private fun watchStylusToolBadge(event: MotionEvent) {
+        val hover = event.actionMasked == MotionEvent.ACTION_HOVER_ENTER || event.actionMasked == MotionEvent.ACTION_HOVER_MOVE
+        val stylus = event.pointerCount > 0 && isStylus(event.getToolType(0))
+        if (!hover || !stylus || viewOnly || mode != Mode.IDLE || writingFocusContact ||
+            crop != null || stickyControl != null || pagesEdgeDrag.visible != null) {
+            stylusToolBadge.clear()
+            return
+        }
+        val eraser = event.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER || tool == Tool.ERASER || primaryStylusButton(event)
+        val x = event.x
+        val y = event.y
+        val safe = HoverBadgeBounds(chrome.left + 4f * density, chrome.top + 4f * density,
+            width - chrome.right - 4f * density, height - chrome.bottom - 4f * density)
+        if (eraser) {
+            stylusToolBadge.show(x, y, "Eraser · ${(eraserSize.radiusDp * 2).roundToInt()} dp",
+                HoverBadgeSymbol.ERASER, 0, safe)
+        } else if ((tool == Tool.PEN || tool == Tool.HIGHLIGHTER) && ::brush.isInitialized) {
+            val name = if (tool == Tool.PEN) "Pen" else "Highlighter"
+            val width = java.lang.String.format(java.util.Locale.US, "%.2f", brush.size).trimEnd('0').trimEnd('.')
+            val color = if (showsNight(toDocX(x), toDocY(y))) NightMode.ink(brush.colorIntArgb) else brush.colorIntArgb
+            stylusToolBadge.show(x, y, "$name · $width pt", HoverBadgeSymbol.INK, color, safe)
+        } else {
+            val label = when (tool) {
+                Tool.PEN -> "Pen"
+                Tool.HIGHLIGHTER -> "Highlighter"
+                Tool.ERASER -> "Eraser"
+                Tool.TAPE -> "Recall tape"
+                Tool.LASSO -> "Lasso select"
+                Tool.SHAPE -> "Shape"
+                Tool.TEXT -> "Text"
+                Tool.LASER -> "Laser"
+                Tool.STICKY -> "Sticky note"
+                Tool.TABLE -> "Table"
+                Tool.SPACE -> "Insert space"
+            }
+            stylusToolBadge.show(x, y, label, HoverBadgeSymbol.NONE, 0, safe)
+        }
+    }
+
     override fun dispatchHoverEvent(event: MotionEvent): Boolean {
+        watchPagesEdgeHover(event)
         watchRecallHover(event)
+        watchStylusToolBadge(event)
         if (event.pointerCount > 0 && isStylus(event.getToolType(0))) {
             lastStylusTime = event.eventTime
             onPenSeen()
@@ -4745,6 +5008,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
                     }
                 }
             }
+            watchOpenStickyHover(event)
             watchStickyPeek(event)
             watchLinkHover(event)
             // The laser's dot follows a hovering pen too, so it can point without touching.
@@ -5298,8 +5562,8 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
 
     private fun draggedTape(): RecallTapeElement? {
         if (!tapeValid || !tapeMoved) return null
-        val b = RecallTapeGeometry.dragged(shapeStartX, shapeStartY, shapeEndX, shapeEndY, tapePage) ?: return null
-        return RecallTapeElement(newId(), (b.left + b.right) / 2, (b.top + b.bottom) / 2, b.width, b.height, 0f, gestureTapeStyle.opaqueArgb, gestureTapeStyle.edge)
+        val b = RecallTapeGeometry.straightDragged(shapeStartX, shapeStartY, shapeEndX, gestureTapeStyle.thickness, tapePage) ?: return null
+        return RecallTapeElement(newId(), (b.left + b.right) / 2, (b.top + b.bottom) / 2, b.width, b.height, 0f, gestureTapeStyle.opaqueArgb, io.github.parthkinkar.openink.model.TapeEdge.STRAIGHT)
     }
 
     private fun endShape(commit: Boolean, endTime: Long = 0L) {
@@ -5524,7 +5788,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     }
 
     protected fun clearHistory() {
-        recallReveal.clear()
+        recallReveal.clear(); recallFade.clear()
         undoStack.clear()
         redoStack.clear()
         notifyHistory()
@@ -5539,7 +5803,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         val edit = from.removeLastOrNull() ?: return
         if (edit.structure != null || edit.changes.any { change ->
             change.removedElements.any { it is RecallTapeElement } || change.addedElements.any { it is RecallTapeElement }
-        }) recallReveal.clear()
+        }) { recallReveal.clear(); recallFade.clear() }
         if (edit.structure != null) beforePagesStep()
         edit.structure?.let { if (reverse) it.undo() else it.redo() }
         for (change in edit.changes) {

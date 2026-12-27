@@ -39,6 +39,7 @@ import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
@@ -84,7 +85,7 @@ internal fun WidthDots(kind: WidthKind, presets: WidthPresets, vertical: Boolean
                     onDismissRequest = { editing = false },
                     properties = PopupProperties(focusable = true),
                 ) {
-                    WidthSlider(kind, width) { onChange(presets.withCurrent(it)) }
+                    WidthSlider(kind, width, vertical) { onChange(presets.withCurrent(it)) }
                 }
             }
         }
@@ -111,14 +112,15 @@ private fun WidthDot(
     val dot by animateDpAsState(dotTarget, tween(100), label = "width scrub")
     Box(
         Modifier
-            .hoverName("Width ${formatWidth(width)} pt · hold and slide")
+            .hoverName("Width ${formatWidth(width)} pt · hold and swipe up/down or left/right")
             .size(32.dp)
             .clip(CircleShape)
             .then(if (active) Modifier.background(c.primarySoft).border(1.dp, c.primary, CircleShape) else Modifier)
             .secondaryScrubGesture(
-                label = "Width ${formatWidth(width)} pt" + if (selected) ", selected. Hold and slide to adjust" else ". Hold and slide to adjust",
+                label = "Width ${formatWidth(width)} pt" + if (selected) ", selected. Hold and swipe up/down or left/right to adjust" else ". Hold and swipe up/down or left/right to adjust",
                 tapLabel = if (selected) "Open width slider" else "Select width",
                 stepDistance = 8.dp,
+                twoAxis = true,
                 onTap = onClick,
                 onBegin = { scrubStart = width; proposed = width },
                 onSteps = { offset -> proposed = valueFrom(scrubStart, offset) },
@@ -137,26 +139,79 @@ private fun WidthDot(
     ) {
         Box(Modifier.size(dot).background(if (active) c.onPrimarySoft else c.textMuted, CircleShape))
     }
-    proposed?.let { actual ->
-        SecondaryScrubPreview(vertical) {
-            Text("${formatWidth(actual)} pt", style = OiType.LabelStrong, color = c.text)
-            // The number reflects the exact snapped width, with a smoothly thickening line
-            // and a fixed-size container so the preview and toolbar stay stationary.
-            val thickness by animateDpAsState(
-                (9f * (actual / kind.defaults[1]).pow(0.8f)).coerceIn(2f, 24f).dp,
-                tween(100), label = "live nib thickness",
-            )
-            Box(Modifier.size(width = 190.dp, height = 30.dp), contentAlignment = Alignment.Center) {
-                Box(Modifier.size(width = 150.dp, height = thickness).background(c.text, CircleShape))
-            }
-            Text("← Thinner · lift to apply · Thicker →", style = OiType.Meta, color = c.textMuted)
+    proposed?.let { WidthScrubPreview(kind, it, vertical) }
+}
+
+/** Keep the exact numeric and stroke preview transient until the original pointer lifts. */
+@Composable
+private fun WidthScrubPreview(kind: WidthKind, actual: Float, vertical: Boolean) {
+    val c = Oi.colors
+    SecondaryScrubPreview(vertical) {
+        Text("${formatWidth(actual)} pt", style = OiType.LabelStrong, color = c.text)
+        val thickness by animateDpAsState(
+            (9f * (actual / kind.defaults[1]).pow(0.8f)).coerceIn(2f, 24f).dp,
+            tween(100), label = "live nib thickness",
+        )
+        Box(Modifier.size(width = 190.dp, height = 30.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.size(width = 150.dp, height = thickness).background(c.text, CircleShape))
         }
+        Text("← / ↓ Thinner · lift to apply · Thicker ↑ / →", style = OiType.Meta, color = c.textMuted)
+    }
+}
+
+/** Numeric width pills and presets support the same hold-to-scrub gesture as the three dots. */
+@Composable
+internal fun ScrubbableWidthValue(
+    kind: WidthKind,
+    width: Float,
+    modifier: Modifier,
+    style: TextStyle,
+    color: Color,
+    vertical: Boolean = false,
+    onTap: () -> Unit = {},
+    tapLabel: String = "Width value",
+    onWidth: (Float) -> Unit,
+) {
+    var proposed by remember { mutableStateOf<Float?>(null) }
+    var scrubStart by remember { mutableStateOf(width) }
+    fun valueFrom(start: Float, offset: Int) =
+        SecondaryScrub.width(start, offset, kind.min, kind.max, kind.step)
+    fun adjust(offset: Int): Boolean {
+        val next = valueFrom(width, offset)
+        if (!SecondaryScrub.widthChanged(width, next)) return false
+        onWidth(next)
+        return true
+    }
+    Box(
+        modifier.hoverName("Width ${formatWidth(width)} pt · hold and swipe")
+            .secondaryScrubGesture(
+                label = "Width ${formatWidth(width)} pt. Hold and swipe up/down or left/right to adjust",
+                tapLabel = tapLabel,
+                stepDistance = 8.dp,
+                onTap = onTap,
+                onBegin = { scrubStart = width; proposed = width },
+                onSteps = { proposed = valueFrom(scrubStart, it) },
+                onFinish = { released ->
+                    val value = proposed
+                    proposed = null
+                    if (value != null && SecondaryScrub.commit(released, SecondaryScrub.widthChanged(scrubStart, value))) onWidth(value)
+                },
+                twoAxis = true,
+                actions = listOf(
+                    CustomAccessibilityAction("Thinner") { adjust(-1) },
+                    CustomAccessibilityAction("Thicker") { adjust(1) },
+                ),
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text("${formatWidth(proposed ?: width)} pt", style = style, color = color)
+        proposed?.let { WidthScrubPreview(kind, it, vertical) }
     }
 }
 
 /** The bar that opens from the picked width circle: − slider + and the number. */
 @Composable
-private fun WidthSlider(kind: WidthKind, width: Float, onWidth: (Float) -> Unit) {
+private fun WidthSlider(kind: WidthKind, width: Float, vertical: Boolean, onWidth: (Float) -> Unit) {
     val c = Oi.colors
     val range = kind.max - kind.min
     // The slider is quadratic: fine widths, where small differences matter, get most of its length.
@@ -178,10 +233,11 @@ private fun WidthSlider(kind: WidthKind, width: Float, onWidth: (Float) -> Unit)
         SmallRoundButton(Sym.Remove, "Thinner", width > kind.min, size = 32.dp) { onWidth(down()) }
         OiSlider(position, { onWidth(snap(kind.min + range * it * it)) }, Modifier.width(170.dp))
         SmallRoundButton(Sym.Add, "Thicker", width < kind.max, size = 32.dp) { onWidth(up()) }
-        Box(
+        ScrubbableWidthValue(
+            kind, width,
             Modifier.height(32.dp).clip(RoundedCornerShape(16.dp)).background(c.field).padding(horizontal = 12.dp),
-            contentAlignment = Alignment.Center,
-        ) { Text("${formatWidth(width)} pt", style = CardLabelStyle.copy(fontSize = 12.5.sp), color = c.text) }
+            style = CardLabelStyle.copy(fontSize = 12.5.sp), color = c.text, vertical = vertical, onWidth = onWidth,
+        )
     }
 }
 

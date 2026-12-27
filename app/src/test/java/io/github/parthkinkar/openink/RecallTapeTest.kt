@@ -2,6 +2,7 @@ package io.github.parthkinkar.openink
 
 import io.github.parthkinkar.openink.canvas.RecallTapeGeometry
 import io.github.parthkinkar.openink.canvas.RecallTapeReveal
+import io.github.parthkinkar.openink.canvas.RecallTapeFade
 import io.github.parthkinkar.openink.model.RecallTapeElement
 import io.github.parthkinkar.openink.model.RecallTapeStyle
 import io.github.parthkinkar.openink.model.TapeEdge
@@ -20,6 +21,17 @@ class RecallTapeTest {
         assertEquals(110f, b.right, 0.001f)
         assertEquals(34f, b.bottom, 0.001f)
         assertNull(RecallTapeGeometry.dragged(20f, 25f, 21f, 26f, page))
+    }
+
+    @Test fun straightStripUsesChosenThicknessAndStartingLine() {
+        val page = RecallTapeGeometry.Box(0f, 0f, 200f, 100f)
+        val b = RecallTapeGeometry.straightDragged(20f, 40f, 140f, 14f, page)!!
+        assertEquals(120f, b.width, 0.001f)
+        assertEquals(14f, b.height, 0.001f)
+        assertEquals(40f, (b.top + b.bottom) / 2f, 0.001f)
+        assertEquals(b, RecallTapeGeometry.straightDragged(140f, 40f, 20f, 14f, page))
+        assertNull(RecallTapeGeometry.straightDragged(20f, 40f, 21f, 14f, page))
+        assertEquals(48f, RecallTapeStyle(thicknessPt = 100f).thickness, 0.001f)
     }
 
     @Test fun reversedDragAndRotationAreHitTestedCorrectly() {
@@ -57,6 +69,28 @@ class RecallTapeTest {
         state.toggle("other")
         state.clear()
         assertFalse(state.revealed("other"))
+    }
+
+    @Test fun touchTargetsTopmostTapeAndDoesNotSelectOrdinaryInk() {
+        val top = cover.copy(id = "top")
+        assertEquals(top, RecallTapeGeometry.topmostTouched(listOf(cover, top), 60f, 40f, 60f, 40f, 1f))
+        assertNull(RecallTapeGeometry.topmostTouched(listOf(cover), 200f, 200f, 200f, 200f, 1f))
+    }
+
+    @Test fun revealFadesToReadableTranslucencyAndReturnsToOpaque() {
+        val fade = RecallTapeFade()
+        assertEquals(255, fade.frame("cover", false, 0).alpha)
+        assertEquals(255, fade.frame("cover", true, 10).alpha)
+        assertTrue(fade.frame("cover", true, 85).alpha in 45..254)
+        assertEquals(44, fade.frame("cover", true, 160).alpha)
+        assertEquals(44, fade.frame("cover", false, 200).alpha)
+        assertEquals(255, fade.frame("cover", false, 350).alpha)
+    }
+
+    @Test fun decorativeEdgesAreVisibleAlongLongHorizontalTape() {
+        val edge = RecallTapeGeometry.decorativeEdge(120f, 18f)
+        assertTrue(edge.amplitude >= 3f)
+        assertTrue(edge.repeatCount >= 8)
     }
 
     @Test fun codecPersistsAllEdgesAndAlwaysMakesTapeOpaque() {

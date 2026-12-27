@@ -72,10 +72,10 @@ class StickyControlsTest {
             fun doc(x: Float, y: Float): Pair<Float, Float> =
                 (e.cx + (x * cos(a) - y * sin(a)).toFloat()) to
                     (e.cy + (x * sin(a) + y * cos(a)).toFloat())
-            val s = StickyControls.buttonSize(e)
             val (deleteX, deleteY) = StickyControls.deleteCenter(e)
             val (dx, dy) = doc(deleteX, deleteY)
-            val (fx, fy) = doc(e.width / 2 - s * .7f, -e.height / 2 + s * .7f)
+            val (foldX, foldY) = StickyControls.foldCenter(e)
+            val (fx, fy) = doc(foldX, foldY)
             assertTrue(StickyControls.deleteHits(e, dx, dy, 2f))
             assertFalse(StickyFold.hits(e, dx, dy, 2f))
             assertTrue(StickyFold.hits(e, fx, fy, 2f))
@@ -88,6 +88,46 @@ class StickyControlsTest {
             assertFalse(StickyControls.moveHits(e, dx, dy, 20f))
             assertFalse(StickyControls.moveHits(e, fx, fy, 20f))
             assertFalse(StickyControls.moveHits(e.fold(), mx, my, 20f))
+            val (tx, ty) = doc(0f, -e.height / 2)
+            val (bx, by) = doc(0f, e.height / 2)
+            assertEquals(StickyControls.Edge.TOP, StickyControls.resizeEdgeAt(e, tx, ty, 3f))
+            assertEquals(StickyControls.Edge.BOTTOM, StickyControls.resizeEdgeAt(e, bx, by, 3f))
+            assertEquals(null, StickyControls.resizeEdgeAt(e, mx, my, 30f))
+            assertEquals(null, StickyControls.resizeEdgeAt(e, dx, dy, 30f))
+            assertEquals(null, StickyControls.resizeEdgeAt(e, fx, fy, 30f))
+            assertEquals(null, StickyControls.resizeEdgeAt(e.fold(), tx, ty, 30f))
         }
+    }
+
+    @Test fun resizeTopAndBottomKeepOppositeEdgeAndRespectMinimumAndPage() {
+        val e = note()
+        val smaller = StickyControls.resizedNote(e, StickyControls.Edge.TOP, 0f, 500f, 80f, 400f, 500f)
+        assertEquals(80f, smaller.height, .001f)
+        assertEquals(e.cy + e.height / 2, smaller.cy + smaller.height / 2, .001f)
+        assertEquals(80f, smaller.baseHeight, .001f)
+        val taller = StickyControls.resizedNote(e, StickyControls.Edge.BOTTOM, 0f, 1000f, 80f, 400f, 500f)
+        assertEquals(500f, taller.cy + taller.height / 2, .001f)
+        assertEquals(e.cy - e.height / 2, taller.cy - taller.height / 2, .001f)
+        assertEquals(e.text, taller.text)
+        assertEquals(e.width, taller.width, .001f)
+        assertEquals(e.fontSize, taller.fontSize, .001f)
+        val saved = ElementCodec.decode(ElementCodec.encode(listOf(taller.fold()))).single() as StickyElement
+        assertTrue(saved.folded)
+        assertEquals(StickyElement.MARKER_SIZE, saved.height, .001f)
+        assertEquals(taller.height, saved.opened().height, .001f)
+        assertEquals(taller.baseHeight, saved.opened().baseHeight, .001f)
+        assertEquals(taller.text, saved.text)
+    }
+
+    @Test fun rotatedResizeProjectsOntoLocalAxisAndPreservesFixedEdge() {
+        val e = note(90f)
+        val taller = StickyControls.resizedNote(e, StickyControls.Edge.BOTTOM, -1000f, 99f, 60f, 400f, 500f)
+        assertEquals(0f, taller.cx - taller.height / 2, .001f)
+        assertEquals(e.cx + e.height / 2, taller.cx + taller.height / 2, .001f)
+        assertEquals(e.cy, taller.cy, .001f)
+        val unchanged = StickyControls.resizedNote(e, StickyControls.Edge.BOTTOM, 0f, 100f, 60f, 400f, 500f)
+        assertEquals(e, unchanged) // horizontal motion in the local note frame does not resize.
+        val folded = e.fold()
+        assertEquals(folded, StickyControls.resizedNote(folded, StickyControls.Edge.TOP, 10f, 10f, 60f, null, null))
     }
 }

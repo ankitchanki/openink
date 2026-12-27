@@ -105,8 +105,9 @@ data class ShapeElement(
 /** Decorative edge of an opaque study tape. */
 enum class TapeEdge(val label: String) { STRAIGHT("Straight"), ZIGZAG("Zigzag"), SQUIGGLY("Squiggly") }
 
-data class RecallTapeStyle(val argb: Int = 0xFFF2C94C.toInt(), val edge: TapeEdge = TapeEdge.STRAIGHT) {
+data class RecallTapeStyle(val argb: Int = 0xFF92C9F4.toInt(), val edge: TapeEdge = TapeEdge.STRAIGHT, val thicknessPt: Float = 18f) {
     val opaqueArgb get() = argb or 0xFF000000.toInt()
+    val thickness get() = thicknessPt.takeIf { it.isFinite() }?.coerceIn(8f, 48f) ?: 18f
 }
 
 /** A non-destructive answer cover. Reveal/hover state is deliberately never serialized. */

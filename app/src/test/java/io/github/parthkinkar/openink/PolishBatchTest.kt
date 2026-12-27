@@ -1,6 +1,7 @@
 package io.github.parthkinkar.openink
 
 import io.github.parthkinkar.openink.canvas.NightMode
+import io.github.parthkinkar.openink.canvas.StickyControls
 import io.github.parthkinkar.openink.canvas.StickyFold
 import io.github.parthkinkar.openink.focus.FocusPhaseKind
 import io.github.parthkinkar.openink.focus.FocusRun
@@ -71,7 +72,8 @@ class PolishBatchTest {
 
     @Test fun onlyTheButtonFoldsAnOpenNote() {
         val n = note()
-        assertTrue(StickyFold.hits(n, 200f + 82f, 300f - 102f, 0f))
+        val (fx, fy) = StickyControls.foldCenter(n)
+        assertTrue(StickyFold.hits(n, n.cx + fx, n.cy + fy, 0f))
         assertFalse(StickyFold.hits(n, 200f, 300f, 3f))
         assertFalse(StickyFold.hits(n, 200f - 82f, 300f - 102f, 3f))
         val f = n.fold()

@@ -34,9 +34,7 @@ object StickyFold {
         val lx = (dx * cos(a) - dy * sin(a)).toFloat()
         val ly = (dx * sin(a) + dy * cos(a)).toFloat()
         if (e.folded) return kotlin.math.abs(lx) <= e.width / 2 + slop && kotlin.math.abs(ly) <= e.height / 2 + slop
-        val s = buttonSize(e)
-        return lx >= e.width / 2 - s * 1.2f - slop && lx <= e.width / 2 + slop &&
-            ly >= -e.height / 2 - slop && ly <= -e.height / 2 + s * 1.2f + slop
+        return StickyControls.foldHits(e, x, y, slop)
     }
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -47,34 +45,54 @@ object StickyFold {
         return if (light > 110) 0x99000000.toInt() else 0xB3FFFFFF.toInt()
     }
 
-    /** The fold button of an open note (on screen only): a small bar, like a window's minimise button. */
-    fun drawButton(canvas: Canvas, e: StickyElement, showDelete: Boolean = false) {
+    /** Three equal, evenly spaced controls and top/bottom grips (screen only). */
+    fun drawButton(canvas: Canvas, e: StickyElement, showDelete: Boolean = false, hovered: Boolean = false) {
         val s = buttonSize(e)
         canvas.save()
         canvas.translate(e.cx, e.cy)
         canvas.rotate(e.rotation)
-        paint.style = Paint.Style.STROKE
+        val mark = markOn(e.fillArgb)
         paint.strokeCap = Paint.Cap.ROUND
         paint.strokeWidth = s * 0.14f
-        paint.color = markOn(e.fillArgb)
-        val cx = e.width / 2 - s * 0.7f
-        val cy = -e.height / 2 + s * 0.7f
-        canvas.drawLine(cx - s * 0.3f, cy, cx + s * 0.3f, cy, paint)
-        if (showDelete) {
-            val (dx, dy) = StickyControls.deleteCenter(e)
-            // A circle gives the separate X a clearly defined target; fold stays a small bar.
-            paint.style = Paint.Style.FILL
-            paint.color = (markOn(e.fillArgb) and 0x00FFFFFF) or 0x28000000
-            canvas.drawCircle(dx, dy, s * 0.6f, paint)
+        if (hovered) {
             paint.style = Paint.Style.STROKE
-            paint.color = markOn(e.fillArgb)
-            canvas.drawLine(dx - s * 0.28f, dy - s * 0.28f, dx + s * 0.28f, dy + s * 0.28f, paint)
-            canvas.drawLine(dx - s * 0.28f, dy + s * 0.28f, dx + s * 0.28f, dy - s * 0.28f, paint)
-            // Six-dot grab handle, visibly different from fold and delete.
-            val (mx, my) = StickyControls.moveCenter(e)
+            paint.color = mark
+            paint.strokeWidth = s * 0.10f
+            canvas.drawRoundRect(-e.width / 2, -e.height / 2, e.width / 2, e.height / 2, s * .2f, s * .2f, paint)
+        }
+        fun target(x: Float, y: Float, draw: () -> Unit) {
             paint.style = Paint.Style.FILL
-            for (col in -1..0) for (row in -1..1) {
-                canvas.drawCircle(mx + (col + 0.5f) * s * 0.33f, my + row * s * 0.29f, s * 0.10f, paint)
+            paint.color = (mark and 0x00FFFFFF) or 0x28000000
+            canvas.drawCircle(x, y, s * .67f, paint)
+            paint.color = mark
+            paint.strokeWidth = s * .14f
+            paint.style = Paint.Style.STROKE
+            draw()
+        }
+        val (fx, fy) = StickyControls.foldCenter(e)
+        target(fx, fy) {
+            canvas.drawLine(fx - s * .28f, fy, fx + s * .28f, fy, paint)
+        }
+        if (showDelete) {
+            val (mx, my) = StickyControls.moveCenter(e)
+            target(mx, my) {
+                paint.style = Paint.Style.FILL
+                for (col in -1..0) for (row in -1..1) {
+                    canvas.drawCircle(mx + (col + 0.5f) * s * .33f, my + row * s * .29f, s * .09f, paint)
+                }
+            }
+            val (dx, dy) = StickyControls.deleteCenter(e)
+            target(dx, dy) {
+                canvas.drawLine(dx - s * .27f, dy - s * .27f, dx + s * .27f, dy + s * .27f, paint)
+                canvas.drawLine(dx - s * .27f, dy + s * .27f, dx + s * .27f, dy - s * .27f, paint)
+            }
+            // A distinct horizontal grip on each paper edge, centred left-to-right.
+            paint.style = Paint.Style.FILL
+            paint.color = mark
+            val half = StickyControls.gripHalfWidth(e)
+            for (sign in listOf(-1f, 1f)) {
+                val y = sign * (e.height / 2 - s * .25f)
+                canvas.drawRoundRect(-half, y - s * .13f, half, y + s * .13f, s * .13f, s * .13f, paint)
             }
         }
         canvas.restore()

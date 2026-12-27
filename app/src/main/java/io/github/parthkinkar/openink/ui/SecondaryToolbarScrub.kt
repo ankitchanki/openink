@@ -45,6 +45,10 @@ internal object SecondaryScrub {
         if (!delta.isFinite() || !distancePerStep.isFinite() || distancePerStep <= 0f) 0
         else (delta / distancePerStep).toInt()
 
+    /** Right and up increase thickness; left and down decrease. Ignore the minor axis. */
+    fun widthDelta(dx: Float, dy: Float): Float =
+        if (!dx.isFinite() || !dy.isFinite()) 0f else if (abs(dx) >= abs(dy)) dx else -dy
+
     fun index(start: Int, offset: Int, count: Int): Int =
         if (count <= 0) 0 else (start.toLong() + offset).coerceIn(0L, count - 1L).toInt()
 
@@ -77,6 +81,7 @@ internal fun Modifier.secondaryScrubGesture(
     onSteps: (Int) -> Unit,
     onFinish: (released: Boolean) -> Unit,
     actions: List<CustomAccessibilityAction> = emptyList(),
+    twoAxis: Boolean = false,
 ): Modifier {
     val tap by rememberUpdatedState(onTap)
     val begin by rememberUpdatedState(onBegin)
@@ -84,7 +89,7 @@ internal fun Modifier.secondaryScrubGesture(
     val finish by rememberUpdatedState(onFinish)
     val haptic = LocalHapticFeedback.current
     val distance = with(LocalDensity.current) { stepDistance.toPx() }
-    return this.pointerInput(distance) {
+    return this.pointerInput(distance, twoAxis) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
             if (down.isConsumed) return@awaitEachGesture
@@ -113,7 +118,7 @@ internal fun Modifier.secondaryScrubGesture(
                 return@awaitEachGesture
             }
 
-            val startX = position.x
+            val start = position
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             var released = false
             var last = 0
@@ -123,7 +128,9 @@ internal fun Modifier.secondaryScrubGesture(
                     val event = awaitPointerEvent(PointerEventPass.Main)
                     val change = event.changes.firstOrNull { it.id == down.id } ?: break
                     if (change.isConsumed || event.changes.any { it.id != down.id && it.pressed }) break
-                    val at = SecondaryScrub.steps(change.position.x - startX, distance)
+                    val travel = change.position - start
+                    val delta = if (twoAxis) SecondaryScrub.widthDelta(travel.x, travel.y) else travel.x
+                    val at = SecondaryScrub.steps(delta, distance)
                     if (at != last) {
                         last = at
                         steps(at)

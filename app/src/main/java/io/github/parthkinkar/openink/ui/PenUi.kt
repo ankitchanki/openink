@@ -187,11 +187,11 @@ internal fun PenPill(state: ToolbarState, vertical: Boolean) = with(state) {
         // Keep the original chip width during a hold (the preview is a floating layer), so
         // the centered secondary toolbar does not jump between differently sized pen names.
         Row(
-            Modifier.hoverName("Pen: ${penType.label} · hold and slide").height(32.dp)
+            Modifier.hoverName("Pen: ${penType.label} · hold and swipe left or right").height(32.dp)
                 .clip(RoundedCornerShape(16.dp))
                 .background(if (scrub != null) c.primarySoft else c.field)
                 .secondaryScrubGesture(
-                    label = "Pen: ${penType.label}. Hold and slide to choose",
+                    label = "Pen: ${penType.label}. Hold and swipe left or right to choose",
                     tapLabel = "Open pen menu", stepDistance = 28.dp,
                     onTap = { menu = true },
                     onBegin = { scrubStart = penType; scrub = penType },
@@ -214,7 +214,7 @@ internal fun PenPill(state: ToolbarState, vertical: Boolean) = with(state) {
                         },
                     ),
                 )
-                .padding(start = if (vertical) 7.dp else 10.dp, end = if (vertical) 7.dp else 12.dp),
+                .padding(start = if (vertical) 7.dp else 10.dp, end = if (vertical) 7.dp else 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -222,7 +222,6 @@ internal fun PenPill(state: ToolbarState, vertical: Boolean) = with(state) {
             PenTypeIcon(penType, tint, color.inkAt(night), size = 19.dp)
             if (!vertical) {
                 Text(penType.label, style = TextStyle(fontFamily = InterFamily, fontWeight = FontWeight.Medium, fontSize = 12.5.sp), color = tint)
-                SymIcon(Sym.ExpandMore, size = 16.dp, tint = c.textMuted)
             }
         }
         scrub?.let { proposed ->

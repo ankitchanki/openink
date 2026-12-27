@@ -39,6 +39,7 @@ import io.github.parthkinkar.openink.canvas.PenSpec
 import io.github.parthkinkar.openink.canvas.PenType
 import io.github.parthkinkar.openink.canvas.LineStyle
 import io.github.parthkinkar.openink.canvas.LaserSettings
+import io.github.parthkinkar.openink.canvas.StickyControls
 import io.github.parthkinkar.openink.canvas.StickyMeasure
 import io.github.parthkinkar.openink.canvas.RulerKind
 import io.github.parthkinkar.openink.canvas.Tables
@@ -77,6 +78,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -196,7 +199,7 @@ private object ToolMemory {
         selectMode = pick("selectMode", SelectMode.entries.toTypedArray(), selectMode)
         shapeKind = pick("shapeKind", ShapeKind.entries.toTypedArray(), shapeKind)
         lineStyle = pick("lineStyle", LineStyle.entries.toTypedArray(), lineStyle)
-        tape = RecallTapeStyle(o.optInt("tapeColor", tape.argb) or 0xFF000000.toInt(), pick("tapeEdge", TapeEdge.entries.toTypedArray(), tape.edge))
+        tape = RecallTapeStyle(o.optInt("tapeColor", tape.argb) or 0xFF000000.toInt(), TapeEdge.STRAIGHT, o.optDouble("tapeThickness", 18.0).toFloat().takeIf { it.isFinite() }?.coerceIn(8f, 48f) ?: 18f)
         penType = pick("penType", PenType.entries.toTypedArray(), penType)
         nibAngle = NibAngle.normal(o.optInt("nibAngle", nibAngle))
         o.optJSONObject("penPressures")?.let { p ->
@@ -279,7 +282,7 @@ private object ToolMemory {
         .put("eraserMode", eraserMode.name).put("eraserSize", eraserSize.name)
         .put("stylusOnly", stylusOnly).put("penSeen", penSeen).put("selectMode", selectMode.name)
         .put("shapeKind", shapeKind.name).put("lineStyle", lineStyle.name).put("optionsOpen", optionsOpen)
-        .put("tapeColor", tape.opaqueArgb).put("tapeEdge", tape.edge.name)
+        .put("tapeColor", tape.opaqueArgb).put("tapeEdge", TapeEdge.STRAIGHT.name).put("tapeThickness", tape.thickness.toDouble())
         .put("penType", penType.name).put("nibAngle", nibAngle)
         .put("penPressures", JSONObject().apply { penPressures.forEach { (pen, level) -> put(pen.name, level) } })
         .put("favouritePens", FavouritePen.toJson(favouritePens))
@@ -675,6 +678,47 @@ fun EditorScreen(
         stickyMoveStart = null
     }
 
+    // A persisted resize is one undoable edit per release; a brand-new note is still only
+    // a draft until fold/save. The text and caret remain live throughout the gesture.
+    data class StickyResizeDraft(val start: StickyElement, val edge: StickyControls.Edge, val dx: Float = 0f, val dy: Float = 0f)
+    var stickyResize by remember(notebookId) { mutableStateOf<StickyResizeDraft?>(null) }
+    fun startStickyResize(edge: StickyControls.Edge) {
+        val ed = stickyEditing ?: return
+        stickyResize = StickyResizeDraft(stickyDocument(ed), edge)
+    }
+    fun resizeStickyEditor(dx: Float, dy: Float) {
+        val ed = stickyEditing ?: return
+        val g = stickyResize ?: return
+        val next = g.copy(dx = g.dx + dx, dy = g.dy + dy)
+        stickyResize = next
+        val start = g.start.copy(text = stickyValue.text.trimEnd())
+        stickyEditing = ed.copy(element = surface.resizeStickyDraft(start, ed.regionKey, g.edge, next.dx, next.dy))
+    }
+    fun endStickyResize() {
+        val g = stickyResize ?: return
+        stickyResize = null
+        val ed = stickyEditing ?: return
+        val doc = stickyDocument(ed)
+        if (doc.height == g.start.height && doc.baseHeight == g.start.baseHeight) return
+        val old = ed.original ?: return
+        val key = ed.regionKey ?: return
+        val (ox, oy) = surface.regionOrigin(key) ?: return
+        val updated = doc.copy(cx = doc.cx - ox, cy = doc.cy - oy)
+        if (updated != old) {
+            surface.replaceObject(key, old, updated)
+            stickyEditing = ed.copy(element = doc, original = updated)
+        }
+    }
+    fun cancelStickyResize() {
+        val g = stickyResize
+        stickyResize = null
+        val ed = stickyEditing
+        if (g != null && ed != null && g.start.id == ed.element.id) {
+            stickyEditing = ed.copy(element = ed.element.copy(cx = g.start.cx, cy = g.start.cy,
+                height = g.start.height, baseHeight = g.start.baseHeight))
+        }
+    }
+
     /** New drafts have no stored object yet: cancel deletes nothing in the notebook. */
     fun deleteStickyEditor(id: String) {
         val ed = stickyEditing?.takeIf { it.element.id == id } ?: return
@@ -689,16 +733,6 @@ fun EditorScreen(
         if (stickyValue.text.isNotBlank() || ed.original?.text?.isNotBlank() == true) {
             confirmEditingStickyDelete = ed.element.id
         } else deleteStickyEditor(ed.element.id)
-    }
-    confirmEditingStickyDelete?.let { id ->
-        ConfirmDialog(
-            title = "Delete sticky note?",
-            message = if (stickyEditing?.original != null) "This removes the note from this page. You can undo it."
-                else "Discard the draft and its text?",
-            confirmLabel = "Delete",
-            onConfirm = { confirmEditingStickyDelete = null; deleteStickyEditor(id) },
-            onDismiss = { confirmEditingStickyDelete = null },
-        )
     }
 
     fun startNewSticky(tapLeft: Float, top: Float, width: Float?, height: Float?) {
@@ -722,19 +756,15 @@ fun EditorScreen(
     }
 
     var stickyDelete by remember(notebookId) { mutableStateOf<Pair<String, StickyElement>?>(null) }
-    stickyDelete?.let { (key, note) ->
-        ConfirmDialog(
-            title = "Delete sticky note?",
-            message = "This removes the note from this page. You can undo it.",
-            confirmLabel = "Delete",
-            onConfirm = { surface.deleteSticky(key, note); stickyDelete = null },
-            onDismiss = { stickyDelete = null },
-        )
-    }
     SideEffect {
         surface.onStickyDeleteRequested = { key, note -> stickyDelete = key to note }
         surface.onOutsideStickyEditTouch = {
-            if (stickyEditing != null) { commitSticky(); true } else false
+            when {
+                confirmEditingStickyDelete != null -> { confirmEditingStickyDelete = null; true }
+                stickyDelete != null -> { stickyDelete = null; true }
+                stickyEditing != null -> { commitSticky(); true }
+                else -> false
+            }
         }
         surface.onStickyBox = { left, top, w, h, existing, key ->
             val current = stickyEditing
@@ -1042,7 +1072,13 @@ fun EditorScreen(
     if (!pane.second) BackHandler(onBack = onClose)
     // Registered after the one above, so while typing, Back finishes the text box instead of leaving.
     BackHandler(enabled = textEditing != null) { commitText() }
-    BackHandler(enabled = stickyEditing != null) { commitSticky() }
+    BackHandler(enabled = stickyEditing != null || stickyDelete != null || confirmEditingStickyDelete != null) {
+        when {
+            confirmEditingStickyDelete != null -> confirmEditingStickyDelete = null
+            stickyDelete != null -> stickyDelete = null
+            else -> commitSticky()
+        }
+    }
     BackHandler(enabled = tableTyping != null) { commitTableTyping() }
     LaunchedEffect(tool, viewOnly) { if (tool != Tool.TABLE || viewOnly) { commitTableTyping(); tablePlusMenu = false } }
     BackHandler(enabled = cropping) { surface.endCrop(commit = false) }
@@ -1554,6 +1590,31 @@ fun EditorScreen(
         }
     }
 
+    // A narrow edge gesture is independent of auto-opening hover shortcuts: the handle only appears
+    // over a bare page gutter and its inward drag is intentional. Retain the accessible Pages button.
+    val edgeTouchesScreen = if (pagesOnRight) area.atRight else area.atLeft
+    val edgeToolbarFree = if (pagesOnRight) sidebarEnd == 0.dp else sidebarStart == 0.dp
+    val edgePagesEnabled = active && loaded && surface is PagedCanvasView && canShowPagesSidebar &&
+        edgeTouchesScreen && edgeToolbarFree && !showPagesSidebar && !showPageManager &&
+        !cropping && !showExport && !showTemplateEditor && templatePageId == null && pageConfirm == null &&
+        textEditing == null && stickyEditing == null && tableTyping == null && !tablePlusMenu &&
+        !showScreenshot && !showConvert && makeTaskInk == null && !searching &&
+        !tasksPanel && !relatedPanel && !marksPanel && aiPanel == null && !focusCard &&
+        linkAnchor == null && linkChange == null && linkTap == null && !focusDockOpen && !recordings.open &&
+        toolbarDrag.tool == null
+    val edgeTop = toolbarChrome.top + if (area.atTop && position == ToolbarPosition.TOP) verticalOptions else 0.dp
+    val edgeBottom = toolbarChrome.bottom + if (area.atBottom && position == ToolbarPosition.BOTTOM) verticalOptions else 0.dp
+    SideEffect {
+        surface.onPagesEdgeOpen = ::openPagesPanel
+        surface.setPagesEdgeNavigation(edgePagesEnabled, pagesOnRight, edgeTop.value + 6f, edgeBottom.value + 6f)
+    }
+    DisposableEffect(surface) {
+        onDispose {
+            surface.setPagesEdgeNavigation(false)
+            surface.onPagesEdgeOpen = {}
+        }
+    }
+
     fun openSearchPanel() {
         if (searching || showPageManager) return
         commitTyping()
@@ -2000,13 +2061,17 @@ fun EditorScreen(
         // The sticky note being typed in, the same way.
         stickyEditing?.let { ed ->
             StickyEditOverlay(
-                surface, ed, stickyValue, { stickyValue = it }, viewportTick,
+                surface, ed.copy(element = stickyDocument(ed)), stickyValue, { stickyValue = it }, viewportTick,
                 onFold = { finishSticky(true) },
                 onDelete = ::requestEditingStickyDelete,
                 onMoveStart = { stickyMoveStart = stickyEditing?.element },
                 onMove = ::moveStickyEditor,
                 onMoveEnd = { stickyMoveStart = null },
                 onMoveCancel = ::cancelStickyMove,
+                onResizeStart = ::startStickyResize,
+                onResize = ::resizeStickyEditor,
+                onResizeEnd = ::endStickyResize,
+                onResizeCancel = ::cancelStickyResize,
             )
             val imeBottom = WindowInsets.ime.getBottom(density)
             LaunchedEffect(imeBottom, ed.element.id) {
@@ -2014,6 +2079,22 @@ fun EditorScreen(
                 val boxBottom = surface.screenY(ed.element.cy + ed.element.height / 2) + 48 * density.density
                 val visibleBottom = surface.height - (imeBottom - area.below).coerceAtLeast(0)
                 if (boxBottom > visibleBottom) surface.scrollByScreen(boxBottom - visibleBottom)
+            }
+        }
+
+        // Sticky delete confirmation is a compact, nonmodal card in this pane, not a full-screen dialog.
+        confirmEditingStickyDelete?.let { id ->
+            stickyEditing?.takeIf { it.element.id == id }?.let { ed ->
+                StickyDeletePrompt(surface, stickyDocument(ed), ed.original == null, viewportTick,
+                    onConfirm = { confirmEditingStickyDelete = null; deleteStickyEditor(id) },
+                    onDismiss = { confirmEditingStickyDelete = null })
+            }
+        }
+        stickyDelete?.let { (key, note) ->
+            surface.regionOrigin(key)?.let { (ox, oy) ->
+                StickyDeletePrompt(surface, note.copy(cx = note.cx + ox, cy = note.cy + oy), false, viewportTick,
+                    onConfirm = { surface.deleteSticky(key, note); stickyDelete = null },
+                    onDismiss = { stickyDelete = null })
             }
         }
 
@@ -2044,18 +2125,20 @@ fun EditorScreen(
             Box(Modifier.align(Alignment.TopEnd).then(edge)) { rightCluster() }
         }
         if (writingFocus) {
-            WritingFocusDockPlacement(
-                pane = area.rect, anchor = focusDockAnchor, open = focusDockOpen,
-            ) { paletteOnLeft, cardWidth ->
-                WritingFocusDock(
-                    state = toolbarState, open = focusDockOpen, paletteOnLeft = paletteOnLeft, cardWidth = cardWidth,
-                    onToggle = {
-                        if (!focusDockOpen) focusDockAnchor = null
-                        focusDockOpen = !focusDockOpen
-                    }, onDismiss = { focusDockOpen = false },
-                    onRestore = { focusDockOpen = false; app.settings.setWritingFocus(false) },
-                )
+            val dockPane = with(density) {
+                FocusPuckGeometry.inset(area.rect, chrome.left.roundToPx(), chrome.top.roundToPx(),
+                    chrome.right.roundToPx(), chrome.bottom.roundToPx())
             }
+            WritingFocusDockPlacement(
+                pane = dockPane, anchor = focusDockAnchor, open = focusDockOpen,
+                savedPuck = FocusPuckPosition(settings.writingFocusPuckX, settings.writingFocusPuckY),
+                onSavePuck = { app.settings.setWritingFocusPuckPosition(it.x, it.y) },
+                savedShortcuts = settings.writingFocusShortcuts, onSaveShortcuts = app.settings::setWritingFocusShortcuts,
+                state = toolbarState,
+                onPuckTap = { point -> focusDockAnchor = point; focusDockOpen = true },
+                onDismiss = { focusDockOpen = false },
+                onRestore = { focusDockOpen = false; optionsOpen = true; app.settings.setWritingFocus(false) },
+            )
         } else if (!viewOnly) {
             when (position) {
                 // The tool-settings bar opens next to the toolbar, on the side facing the page.
@@ -2063,7 +2146,10 @@ fun EditorScreen(
                     modifier = Modifier.fillMaxWidth().then(edge),
                     side = sideCluster,
                     toolbar = {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Column(
+                            Modifier.onGloballyPositioned { toolbarDrag.updateDockBounds(it.boundsInRoot()) },
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
                             Toolbar(toolbarState, visibleTools, false, Sym.ExpandMore, Sym.ExpandLess, hiddenTools = settings.toolOrder.filter { it in settings.hiddenTools }, onToolHidden = app.settings::setToolHidden, dragState = toolbarDrag, hoverEnabled = settings.hoverToolSelection, onHoverEnabled = app.settings::setHoverToolSelection, focusEnabled = settings.writingFocus, onFocusEnabled = app.settings::setWritingFocus)
                             if (optionsOpen) { Spacer(Modifier.height(6.dp)); ToolOptionsBar(toolbarState, vertical = false) }
                         }
@@ -2071,7 +2157,8 @@ fun EditorScreen(
                     right = rightCluster,
                 )
                 ToolbarPosition.BOTTOM -> Column(
-                    Modifier.align(Alignment.BottomCenter).then(edge),
+                    Modifier.align(Alignment.BottomCenter).then(edge)
+                        .onGloballyPositioned { toolbarDrag.updateDockBounds(it.boundsInRoot()) },
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     if (optionsOpen) { ToolOptionsBar(toolbarState, vertical = false); Spacer(Modifier.height(6.dp)) }
@@ -2081,7 +2168,10 @@ fun EditorScreen(
                     Modifier.fillMaxSize().padding(start = 6.dp, top = BarSpan + 6.dp, bottom = 6.dp),
                     contentAlignment = Alignment.CenterStart,
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier.onGloballyPositioned { toolbarDrag.updateDockBounds(it.boundsInRoot()) },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Toolbar(toolbarState, visibleTools, true, Sym.ChevronRight, Sym.ChevronLeft, hiddenTools = settings.toolOrder.filter { it in settings.hiddenTools }, onToolHidden = app.settings::setToolHidden, dragState = toolbarDrag, hoverEnabled = settings.hoverToolSelection, onHoverEnabled = app.settings::setHoverToolSelection, focusEnabled = settings.writingFocus, onFocusEnabled = app.settings::setWritingFocus)
                         if (optionsOpen) { Spacer(Modifier.width(6.dp)); ToolOptionsBar(toolbarState, vertical = true) }
                     }
@@ -2090,7 +2180,10 @@ fun EditorScreen(
                     Modifier.fillMaxSize().padding(end = 6.dp, top = BarSpan + 6.dp, bottom = 6.dp),
                     contentAlignment = Alignment.CenterEnd,
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier.onGloballyPositioned { toolbarDrag.updateDockBounds(it.boundsInRoot()) },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         if (optionsOpen) { ToolOptionsBar(toolbarState, vertical = true); Spacer(Modifier.width(6.dp)) }
                         Toolbar(toolbarState, visibleTools, true, Sym.ChevronLeft, Sym.ChevronRight, hiddenTools = settings.toolOrder.filter { it in settings.hiddenTools }, onToolHidden = app.settings::setToolHidden, dragState = toolbarDrag, hoverEnabled = settings.hoverToolSelection, onHoverEnabled = app.settings::setHoverToolSelection, focusEnabled = settings.writingFocus, onFocusEnabled = app.settings::setWritingFocus)
                     }
@@ -2099,7 +2192,10 @@ fun EditorScreen(
         }
       }
       if (active && !viewOnly && !writingFocus) {
-        ToolbarToolDropOverlay(toolbarDrag, toolbarState, bottomPadding = if (position == ToolbarPosition.BOTTOM) 118.dp else 26.dp)
+        ToolbarToolDropOverlay(
+            toolbarDrag, toolbarState, toolbar = position,
+            fallbackInset = 6.dp + BarSpan * (if (optionsOpen) 2 else 1),
+        )
       }
 
         if (showPageManager) {
