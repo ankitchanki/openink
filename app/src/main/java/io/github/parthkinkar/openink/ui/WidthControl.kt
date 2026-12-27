@@ -1,5 +1,8 @@
 package io.github.parthkinkar.openink.ui
 
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -32,7 +35,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
@@ -63,9 +68,16 @@ internal fun WidthDots(kind: WidthKind, presets: WidthPresets, vertical: Boolean
     presets.values.forEachIndexed { i, width ->
         val selected = i == presets.shown
         Box {
-            WidthDot(kind, width, selected) {
-                if (selected) editing = true else onChange(presets.pick(i))
-            }
+            WidthDot(
+                kind, width, selected, vertical,
+                onClick = { if (selected) editing = true else onChange(presets.pick(i)) },
+                onScrub = { newWidth ->
+                    editing = false
+                    // An intentional hold-and-slide edits and selects that particular circle.
+                    // The other two saved presets are not changed.
+                    onChange(presets.pick(i).withCurrent(newWidth))
+                },
+            )
             if (selected && editing) {
                 Popup(
                     popupPositionProvider = remember(vertical, gapPx) { BesideBar(vertical, gapPx) },
@@ -81,20 +93,64 @@ internal fun WidthDots(kind: WidthKind, presets: WidthPresets, vertical: Boolean
 
 /** A circle whose size follows its width (9 dp = the tool's middle preset). */
 @Composable
-private fun WidthDot(kind: WidthKind, width: Float, selected: Boolean, onClick: () -> Unit) {
+private fun WidthDot(
+    kind: WidthKind, width: Float, selected: Boolean, vertical: Boolean,
+    onClick: () -> Unit, onScrub: (Float) -> Unit,
+) {
     val c = Oi.colors
-    val dot = (9f * (width / kind.defaults[1]).pow(0.8f)).coerceIn(3f, 20f).dp
+    var proposed by remember { mutableStateOf<Float?>(null) }
+    var scrubStart by remember { mutableStateOf(width) }
+    fun valueFrom(start: Float, offset: Int) = SecondaryScrub.width(start, offset, kind.min, kind.max, kind.step)
+    fun adjust(offset: Int): Boolean {
+        val next = valueFrom(width, offset)
+        return if (!SecondaryScrub.widthChanged(width, next)) false else { onScrub(next); true }
+    }
+    val shown = proposed ?: width
+    val active = selected || proposed != null
+    val dotTarget = (9f * (shown / kind.defaults[1]).pow(0.8f)).coerceIn(3f, 20f).dp
+    val dot by animateDpAsState(dotTarget, tween(100), label = "width scrub")
     Box(
         Modifier
-            .hoverName("Width ${formatWidth(width)} pt")
+            .hoverName("Width ${formatWidth(width)} pt · hold and slide")
             .size(32.dp)
             .clip(CircleShape)
-            .then(if (selected) Modifier.background(c.primarySoft).border(1.dp, c.primary, CircleShape) else Modifier)
-            .clickable(onClick = onClick)
-            .semantics { contentDescription = "Width ${formatWidth(width)} pt" + if (selected) ": tap to change" else "" },
+            .then(if (active) Modifier.background(c.primarySoft).border(1.dp, c.primary, CircleShape) else Modifier)
+            .secondaryScrubGesture(
+                label = "Width ${formatWidth(width)} pt" + if (selected) ", selected. Hold and slide to adjust" else ". Hold and slide to adjust",
+                tapLabel = if (selected) "Open width slider" else "Select width",
+                stepDistance = 8.dp,
+                onTap = onClick,
+                onBegin = { scrubStart = width; proposed = width },
+                onSteps = { offset -> proposed = valueFrom(scrubStart, offset) },
+                onFinish = { released ->
+                    val value = proposed
+                    proposed = null
+                    if (value != null && SecondaryScrub.commit(released, SecondaryScrub.widthChanged(scrubStart, value))) onScrub(value)
+                },
+                actions = listOf(
+                    CustomAccessibilityAction("Thinner") { adjust(-1) },
+                    CustomAccessibilityAction("Thicker") { adjust(1) },
+                ),
+            )
+            .semantics { this.selected = selected },
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.size(dot).background(if (selected) c.onPrimarySoft else c.textMuted, CircleShape))
+        Box(Modifier.size(dot).background(if (active) c.onPrimarySoft else c.textMuted, CircleShape))
+    }
+    proposed?.let { actual ->
+        SecondaryScrubPreview(vertical) {
+            Text("${formatWidth(actual)} pt", style = OiType.LabelStrong, color = c.text)
+            // The number reflects the exact snapped width, with a smoothly thickening line
+            // and a fixed-size container so the preview and toolbar stay stationary.
+            val thickness by animateDpAsState(
+                (9f * (actual / kind.defaults[1]).pow(0.8f)).coerceIn(2f, 24f).dp,
+                tween(100), label = "live nib thickness",
+            )
+            Box(Modifier.size(width = 190.dp, height = 30.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.size(width = 150.dp, height = thickness).background(c.text, CircleShape))
+            }
+            Text("← Thinner · lift to apply · Thicker →", style = OiType.Meta, color = c.textMuted)
+        }
     }
 }
 

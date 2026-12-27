@@ -144,7 +144,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     private fun watchRecallHover(event: MotionEvent) {
         val id = when (event.actionMasked) {
             MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE ->
-                if (event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) recallTapeAt(event.x, event.y)?.second?.id else null
+                if (event.pointerCount > 0 && event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) recallTapeAt(event.x, event.y)?.second?.id else null
             else -> null
         }
         if (recallReveal.hover(id)) redraw()
@@ -840,6 +840,9 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
     private var activeStrokeId: InProgressStrokeId? = null
     private var writingFocusTap: WritingFocusTap? = null
+    private val writingFocusBarrel = WritingFocusBarrelGesture()
+    private var writingFocusHovering = false
+    private var writingFocusContact = false
     private var activeIsStylus = false
     private var lastX = 0f
     private var lastY = 0f
@@ -849,6 +852,20 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        // A barrel held over paper and then brought into contact must still erase as usual.
+        // Keep the contact flag even for overlays that handle a touch before the ink mode starts.
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                writingFocusContact = true
+                writingFocusHovering = false
+                writingFocusBarrel.cancel(primaryStylusButton(event))
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                writingFocusContact = false
+                writingFocusHovering = false
+                writingFocusBarrel.cancel(primaryStylusButton(event))
+            }
+        }
         // A touch passed down to the canvas while a sticky editor is open is a dismissal,
         // not a new note, pen stroke or scroll. Its entire pointer gesture is consumed.
         if (event.actionMasked == MotionEvent.ACTION_DOWN) stickyEditorDismissTouch = false
@@ -4671,12 +4688,63 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         }
     }
 
+    private fun primaryStylusButton(event: MotionEvent): Boolean =
+        event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY != 0
+
+    /** Only an actual non-contact S Pen event inside this active focus canvas can open the dock. */
+    private fun writingFocusButtonEvent(event: MotionEvent, primaryPressed: Boolean): Boolean {
+        val eligible = writingFocusTapEnabled && writingFocusHovering && !writingFocusContact &&
+            mode == Mode.IDLE && activePointerId == MotionEvent.INVALID_POINTER_ID && !viewOnly &&
+            crop == null && event.pointerCount > 0 && event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS &&
+            event.x >= 0f && event.y >= 0f && event.x < width && event.y < height
+        return when (writingFocusBarrel.observe(eligible, primaryPressed, event.eventTime)) {
+            BarrelHoverAction.PASS -> false
+            BarrelHoverAction.CAPTURE -> true
+            BarrelHoverAction.OPEN -> {
+                // Same open-only callback and pane-local coordinates as the stationary tap.
+                onWritingFocusTap(event.x, event.y)
+                true
+            }
+        }
+    }
+
+    // Some devices deliver a dedicated generic event, others only update buttonState on a hover.
+    // Both feed the same edge tracker so a press/release reported twice cannot open two palettes.
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (event.pointerCount > 0 && event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS &&
+            event.actionButton == MotionEvent.BUTTON_STYLUS_PRIMARY) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_BUTTON_PRESS -> if (writingFocusButtonEvent(event, true)) return true
+                MotionEvent.ACTION_BUTTON_RELEASE -> if (writingFocusButtonEvent(event, false)) return true
+            }
+        }
+        return super.dispatchGenericMotionEvent(event)
+    }
+
     override fun dispatchHoverEvent(event: MotionEvent): Boolean {
         watchRecallHover(event)
-        if (isStylus(event.getToolType(0))) {
+        if (event.pointerCount > 0 && isStylus(event.getToolType(0))) {
             lastStylusTime = event.eventTime
             onPenSeen()
             removeCallbacks(longPress)
+            if (event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_HOVER_ENTER -> {
+                        writingFocusHovering = true
+                        // A barrel already held when entering the canvas is not a fresh click.
+                        if (primaryStylusButton(event)) writingFocusBarrel.cancel(true)
+                        if (writingFocusButtonEvent(event, primaryStylusButton(event))) return true
+                    }
+                    MotionEvent.ACTION_HOVER_MOVE -> {
+                        writingFocusHovering = true
+                        if (writingFocusButtonEvent(event, primaryStylusButton(event))) return true
+                    }
+                    MotionEvent.ACTION_HOVER_EXIT -> {
+                        writingFocusHovering = false
+                        writingFocusBarrel.cancel(primaryStylusButton(event))
+                    }
+                }
+            }
             watchStickyPeek(event)
             watchLinkHover(event)
             // The laser's dot follows a hovering pen too, so it can point without touching.

@@ -1,6 +1,8 @@
 package io.github.parthkinkar.openink.ui
 
 import android.graphics.Matrix
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -46,6 +48,7 @@ import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -174,14 +177,77 @@ private fun FavouritePen.name() = "${type.label}, ${formatPt(width)} pt"
 @Composable
 internal fun PenPill(state: ToolbarState, vertical: Boolean) = with(state) {
     var menu by remember { mutableStateOf(false) }
+    var scrub by remember { mutableStateOf<PenType?>(null) }
+    var scrubStart by remember { mutableStateOf(penType) }
     val c = Oi.colors
     val inUse = penInUse
+    fun stepPen(offset: Int): PenType =
+        PenType.entries[SecondaryScrub.index(penType.ordinal, offset, PenType.entries.size)]
     Box {
-        BarPill(
-            if (vertical) null else penType.label, null, "Pen: ${penType.label}", onClick = { menu = true },
-            leading = { PenTypeIcon(penType, c.text, color.inkAt(night), size = 19.dp) },
-            trailingSym = if (vertical) null else Sym.ExpandMore,
-        )
+        // Keep the original chip width during a hold (the preview is a floating layer), so
+        // the centered secondary toolbar does not jump between differently sized pen names.
+        Row(
+            Modifier.hoverName("Pen: ${penType.label} · hold and slide").height(32.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(if (scrub != null) c.primarySoft else c.field)
+                .secondaryScrubGesture(
+                    label = "Pen: ${penType.label}. Hold and slide to choose",
+                    tapLabel = "Open pen menu", stepDistance = 28.dp,
+                    onTap = { menu = true },
+                    onBegin = { scrubStart = penType; scrub = penType },
+                    onSteps = { offset ->
+                        scrub = PenType.entries[SecondaryScrub.index(scrubStart.ordinal, offset, PenType.entries.size)]
+                    },
+                    onFinish = { released ->
+                        val choice = scrub
+                        scrub = null
+                        if (choice != null && SecondaryScrub.commit(released, choice != scrubStart)) onPenType(choice)
+                    },
+                    actions = listOf(
+                        CustomAccessibilityAction("Previous pen") {
+                            val next = stepPen(-1)
+                            if (next == penType) false else { onPenType(next); true }
+                        },
+                        CustomAccessibilityAction("Next pen") {
+                            val next = stepPen(1)
+                            if (next == penType) false else { onPenType(next); true }
+                        },
+                    ),
+                )
+                .padding(start = if (vertical) 7.dp else 10.dp, end = if (vertical) 7.dp else 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            val tint = if (scrub != null) c.onPrimarySoft else c.text
+            PenTypeIcon(penType, tint, color.inkAt(night), size = 19.dp)
+            if (!vertical) {
+                Text(penType.label, style = TextStyle(fontFamily = InterFamily, fontWeight = FontWeight.Medium, fontSize = 12.5.sp), color = tint)
+                SymIcon(Sym.ExpandMore, size = 16.dp, tint = c.textMuted)
+            }
+        }
+        scrub?.let { proposed ->
+            SecondaryScrubPreview(vertical) {
+                // Fixed feedback dimensions, with the chosen pen and its live ink sample fading
+                // smoothly between steps. None of the document settings change until lift.
+                Crossfade(proposed, animationSpec = tween(120), label = "pen scrub") { type ->
+                    val ink = penColor(type).inkAt(night).visibleOn(c.card, c.textMuted)
+                    val pen = FavouritePen(type, 0, widths.getValue(type.kind).current, nibAngle = nibAngle)
+                    Row(
+                        Modifier.size(width = 230.dp, height = 48.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        PenTypeIcon(type, c.text, ink, size = 25.dp)
+                        Column(Modifier.weight(1f)) {
+                            Text(type.label, style = OiType.LabelStrong, color = c.text)
+                            Text("${type.ordinal + 1} / ${PenType.entries.size}", style = OiType.Meta, color = c.textMuted)
+                        }
+                        InkSample(pen, ink, Modifier.size(width = 72.dp, height = 32.dp), maxInk = 10.dp)
+                    }
+                }
+                Text("← Slide to choose · lift to apply →", style = OiType.Meta, color = c.textMuted)
+            }
+        }
         OiMenu(expanded = menu, onDismiss = { menu = false }, width = 316.dp) {
             PenType.entries.forEach { type ->
                 val on = type == penType
