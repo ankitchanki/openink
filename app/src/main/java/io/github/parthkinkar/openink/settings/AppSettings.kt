@@ -83,6 +83,8 @@ enum class ToolId(val label: String) {
 data class AppSettings(
     val theme: ThemeMode = ThemeMode.SYSTEM,
     val toolbarPosition: ToolbarPosition = ToolbarPosition.TOP,
+    /** Replace the writing tool bars with a small quick dock (opt-in). */
+    val writingFocus: Boolean = false,
     /** Every tool, in the user's order. Tools added in a later app version are appended. */
     val toolOrder: List<ToolId> = ToolId.entries,
     val hiddenTools: Set<ToolId> = emptySet(),
@@ -195,6 +197,7 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
 
     private val keyTheme = stringPreferencesKey("theme")
     private val keyToolbar = stringPreferencesKey("toolbar_position")
+    private val keyWritingFocus = booleanPreferencesKey("writing_focus_dock")
     private val keyOrder = stringPreferencesKey("tool_order")
     private val keyHidden = stringPreferencesKey("hidden_tools")
     private val keyRightToolbarPins = stringPreferencesKey("right_toolbar_pins")
@@ -268,6 +271,7 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
         return AppSettings(
             theme = ThemeMode.entries.firstOrNull { it.name == this[keyTheme] } ?: ThemeMode.SYSTEM,
             toolbarPosition = ToolbarPosition.entries.firstOrNull { it.name == this[keyToolbar] } ?: ToolbarPosition.TOP,
+            writingFocus = this[keyWritingFocus] ?: false,
             toolOrder = order,
             hiddenTools = this[keyHidden].orEmpty().split(',')
                 .mapNotNull { name -> ToolId.entries.firstOrNull { it.name == name } }.toSet(),
@@ -382,6 +386,7 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
     fun setTheme(mode: ThemeMode) = save { it[keyTheme] = mode.name }
 
     fun setToolbarPosition(position: ToolbarPosition) = save { it[keyToolbar] = position.name }
+    fun setWritingFocus(enabled: Boolean) = save { it[keyWritingFocus] = enabled }
 
     fun setPenOpensLinks(on: Boolean) = save { it[keyPenLinks] = on }
     fun setEraserBackToPen(on: Boolean) = save { it[keyEraserBack] = on }

@@ -108,6 +108,12 @@ fun SettingsPanel(
                     settings.hoverToolSelection, repo::setHoverToolSelection,
                 )
                 CardDivider()
+                PanelSwitchRow(
+                    "Writing focus dock",
+                    "Replace the pen toolbar and colours with a floating quick palette while writing. Restore the full toolbar from the palette.",
+                    settings.writingFocus, repo::setWritingFocus,
+                )
+                CardDivider()
                 val shown = settings.toolOrder.count { it !in settings.hiddenTools }
                 Row(
                     Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 12.dp),

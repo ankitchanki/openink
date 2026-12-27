@@ -174,6 +174,9 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     var onPenSeen: () -> Unit = {}
     /** The pen or a finger (not a palm) touched this view: with two notebooks side by side, it's the one in use now. */
     var onTouched: (stylus: Boolean) -> Unit = {}
+    /** Opt-in focus dock: a stationary short pen tap opens the palette instead of committing a dot. */
+    var writingFocusTapEnabled: Boolean = false
+    var onWritingFocusTap: (Float, Float) -> Unit = { _, _ -> }
     /** Whether the pen is in use in the notebook beside this one. */
     var penElsewhere: () -> Boolean = { false }
     /** A pen wrote or hovered here a moment ago. */
@@ -788,6 +791,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
     private var mode = Mode.IDLE
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
     private var activeStrokeId: InProgressStrokeId? = null
+    private var writingFocusTap: WritingFocusTap? = null
     private var activeIsStylus = false
     private var lastX = 0f
     private var lastY = 0f
@@ -822,6 +826,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
+                writingFocusTap = null // never reinterpret a multi-touch or palm gesture as a tap
                 val newIsStylus = isStylus(event.getToolType(event.actionIndex))
                 when {
                     // Pen touches down while a finger (likely a palm) is working: drop the finger's action.
@@ -1675,6 +1680,11 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         if (scribbleToErase && tool == Tool.PEN && snap == null) scribbleStrokes += id
         activeStrokeId = id
         mode = Mode.DRAW
+        writingFocusTap = if (writingFocusTapEnabled && tool == Tool.PEN && snap == null &&
+            event.actionMasked == MotionEvent.ACTION_DOWN && event.pointerCount == 1 &&
+            event.getToolType(index) == MotionEvent.TOOL_TYPE_STYLUS) {
+            WritingFocusTap(event.getX(index), event.getY(index), event.eventTime, density)
+        } else null
         stabilizer = if (penSmoothing > 0 && tool == Tool.PEN && snap == null) Stabilizer(penSmoothing, event.getX(index), event.getY(index), event.eventTime) else null
         steadyPressure = event.getPressure(index)
         drawnCount = 0
@@ -1689,6 +1699,10 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         val id = activeStrokeId ?: return
         val index = event.findPointerIndex(activePointerId)
         if (index < 0) return
+        writingFocusTap?.let { tap ->
+            for (h in 0 until event.historySize) tap.moved(event.getHistoricalX(index, h), event.getHistoricalY(index, h))
+            tap.moved(event.getX(index), event.getY(index))
+        }
         rulerSnap?.let { snap ->
             // Along the ruler: no prediction (it would be bent off the edge's line anyway).
             val ev = snappedEvent(event, index, MotionEvent.ACTION_MOVE, snap)
@@ -2359,6 +2373,28 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
                     // Android marks touches it decided were a palm as canceled (Android 13+).
                     val canceled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                         (event.flags and MotionEvent.FLAG_CANCELED) != 0
+                    val focusTap = writingFocusTap
+                    val pointerIndex = event.findPointerIndex(activePointerId)
+                    if (!canceled && writingFocusTapEnabled && focusTap != null && pointerIndex >= 0 &&
+                        event.actionMasked == MotionEvent.ACTION_UP && tool == Tool.PEN) {
+                        for (h in 0 until event.historySize) {
+                            focusTap.moved(event.getHistoricalX(pointerIndex, h), event.getHistoricalY(pointerIndex, h))
+                        }
+                        if (focusTap.endsAsTap(event.getX(pointerIndex), event.getY(pointerIndex), event.eventTime)) {
+                            // The normal live ink started immediately at pen-down. Cancel it before
+                            // it becomes a saved stroke, undo item, recording mark, or scribble.
+                            pacer.drop()
+                            strokeRegions.remove(id)
+                            strokeBrushes.remove(id)
+                            strokeMarks.remove(id)
+                            scribbleStrokes.remove(id)
+                            inProgressLayer.cancelStroke(id, event)
+                            endRulerSnap()
+                            resetPointer()
+                            onWritingFocusTap(focusTap.x, focusTap.y)
+                            return
+                        }
+                    }
                     if (canceled) {
                         pacer.drop()
                         inProgressLayer.cancelStroke(id, event)
@@ -2440,6 +2476,7 @@ abstract class InkSurfaceView(context: Context) : FrameLayout(context), InProgre
         mode = Mode.IDLE
         activePointerId = MotionEvent.INVALID_POINTER_ID
         activeStrokeId = null
+        writingFocusTap = null
         activeIsStylus = false
         velocityTracker?.recycle()
         velocityTracker = null

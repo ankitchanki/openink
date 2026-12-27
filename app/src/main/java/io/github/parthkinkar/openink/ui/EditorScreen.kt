@@ -431,6 +431,8 @@ fun EditorScreen(
     var stickyEditing by remember { mutableStateOf<StickyEditing?>(null) }
     var stickyValue by remember { mutableStateOf(TextFieldValue("")) }
     var optionsOpen by tools::optionsOpen
+    var focusDockOpen by remember(notebookId) { mutableStateOf(false) }
+    var focusDockAnchor by remember(notebookId) { mutableStateOf<androidx.compose.ui.geometry.Offset?>(null) }
     // The text box being typed into on the page (null = none), and its text.
     var textEditing by remember { mutableStateOf<TextEditing?>(null) }
     var textValue by remember { mutableStateOf(TextFieldValue("")) }
@@ -501,7 +503,7 @@ fun EditorScreen(
             onRegionModified = { session.regionModified(it); marksTick++ }
             onStructureChanged = { session.structureChanged(); marksTick++; if (!pane.second) split.pagesChanged() }
             onViewportChanged = { viewportTick++; if (!pane.second) split.follow() }
-            onTouched = { stylus -> split.touched(pane.second, stylus) }
+            onTouched = { stylus -> focusDockOpen = false; split.touched(pane.second, stylus) }
             onSelectionChanged = { selectionTick++ }
             onUserScroll = { scrollTick++ }
             onPenErasing = { penErasing = it }
@@ -1095,8 +1097,28 @@ fun EditorScreen(
 
     // Where the floating bars are, so pages are laid out next to them, not under them.
     val position = settings.toolbarPosition
+    val writingFocus = WritingFocusMode.allowed(
+        enabled = settings.writingFocus,
+        tool = tool,
+        blocked = viewOnly || ruler.on || cropping || textEditing != null || stickyEditing != null ||
+            tableTyping != null || tablePlusMenu || showScreenshot || showConvert || showPageManager ||
+            showExport || showTemplateEditor || templatePageId != null || makeTaskInk != null ||
+            searching || tasksPanel || relatedPanel || marksPanel || aiPanel != null || focusCard ||
+            linkAnchor != null || linkChange != null || linkTap != null,
+    )
+    LaunchedEffect(writingFocus, active) {
+        if (!writingFocus || !active) { focusDockOpen = false; focusDockAnchor = null }
+    }
+    LaunchedEffect(surface, writingFocus, active, area.rect) {
+        surface.writingFocusTapEnabled = writingFocus && active
+        surface.onWritingFocusTap = { x, y ->
+            focusDockAnchor = androidx.compose.ui.geometry.Offset(x + area.rect.left, y + area.rect.top)
+            focusDockOpen = true
+        }
+    }
+    BackHandler(enabled = active && focusDockOpen) { focusDockOpen = false }
     val toolbarChrome = when {
-        viewOnly -> ChromeDp(top = BarSpan)
+        writingFocus || viewOnly -> ChromeDp(top = BarSpan)
         position == ToolbarPosition.TOP -> ChromeDp(top = BarSpan)
         position == ToolbarPosition.BOTTOM -> ChromeDp(top = BarSpan, bottom = BarSpan)
         position == ToolbarPosition.LEFT -> ChromeDp(left = BarSpan, top = BarSpan)
@@ -1107,7 +1129,7 @@ fun EditorScreen(
     }
     // Keep the page beside the narrow sidebar, not underneath it. Its edge is user-selectable.
     val pagesOnRight = settings.pagesSidebarRight
-    val verticalOptions = if (optionsOpen && !viewOnly) BarSpan else 0.dp
+    val verticalOptions = if (optionsOpen && !viewOnly && !writingFocus) BarSpan else 0.dp
     val sidebarStart = toolbarChrome.left + if (toolbarChrome.left > 0.dp) verticalOptions else 0.dp
     val sidebarEnd = toolbarChrome.right + if (toolbarChrome.right > 0.dp) verticalOptions else 0.dp
     val paneWidth = with(density) { area.rect.width.toDp() }
@@ -1394,7 +1416,7 @@ fun EditorScreen(
     val configuration = LocalConfiguration.current
     val compactClusters = configuration.screenWidthDp < 1100
     val portraitToolSettings = configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT &&
-        position == ToolbarPosition.TOP && optionsOpen && !viewOnly
+        position == ToolbarPosition.TOP && optionsOpen && !viewOnly && !writingFocus
     val rightCluster: @Composable () -> Unit = {
       FocusScope { focus ->
        Box {
@@ -1548,7 +1570,7 @@ fun EditorScreen(
             })
         }
         // Side panels start under the clusters (and the settings bar), where those reach over this pane.
-        val panelTop = if (!area.atTop) 6.dp else BarSpan + if (position == ToolbarPosition.TOP && optionsOpen && !viewOnly) BarSpan else 6.dp
+        val panelTop = if (!area.atTop) 6.dp else BarSpan + if (position == ToolbarPosition.TOP && optionsOpen && !viewOnly && !writingFocus) BarSpan else 6.dp
         if (pagesSidebarVisible && surface is PagedCanvasView) {
             BackHandler(enabled = textEditing == null && stickyEditing == null && tableTyping == null && !cropping) {
                 showPagesSidebar = false
@@ -1679,7 +1701,7 @@ fun EditorScreen(
                 onClose = ::close,
                 // Under the top-right cluster (below the settings bar when that is open); left of a toolbar on the right edge.
                 modifier = Modifier.align(Alignment.TopEnd)
-                    .padding(top = if (!area.atTop) 12.dp else if (position == ToolbarPosition.TOP && optionsOpen && !viewOnly) 124.dp else 72.dp, end = if (position == ToolbarPosition.RIGHT && !viewOnly) 110.dp else 12.dp),
+                    .padding(top = if (!area.atTop) 12.dp else if (position == ToolbarPosition.TOP && optionsOpen && !viewOnly && !writingFocus) 124.dp else 72.dp, end = if (position == ToolbarPosition.RIGHT && !viewOnly) 110.dp else 12.dp),
             ) }
         }
         // Actions for text selected with a long press.
@@ -1753,7 +1775,7 @@ fun EditorScreen(
             Modifier.align(Alignment.BottomCenter).padding(
                 start = 12.dp, end = 12.dp,
                 bottom = when {
-                    position == ToolbarPosition.BOTTOM && !viewOnly -> BarSpan * (if (optionsOpen) 2 else 1) + 14.dp
+                    position == ToolbarPosition.BOTTOM && !viewOnly && !writingFocus -> BarSpan * (if (optionsOpen) 2 else 1) + 14.dp
                     compactClusters -> 60.dp
                     else -> 12.dp
                 },
@@ -1899,11 +1921,24 @@ fun EditorScreen(
       // The bars: over the whole screen, from the notebook in use.
       if (active) {
         val edge = Modifier.padding(6.dp)
-        if (viewOnly || position != ToolbarPosition.TOP) {
+        if (viewOnly || position != ToolbarPosition.TOP || writingFocus) {
             Box(Modifier.align(Alignment.TopStart).then(edge)) { sideCluster() }
             Box(Modifier.align(Alignment.TopEnd).then(edge)) { rightCluster() }
         }
-        if (!viewOnly) {
+        if (writingFocus) {
+            WritingFocusDockPlacement(
+                pane = area.rect, anchor = focusDockAnchor, open = focusDockOpen,
+            ) { paletteOnLeft, cardWidth ->
+                WritingFocusDock(
+                    state = toolbarState, open = focusDockOpen, paletteOnLeft = paletteOnLeft, cardWidth = cardWidth,
+                    onToggle = {
+                        if (!focusDockOpen) focusDockAnchor = null
+                        focusDockOpen = !focusDockOpen
+                    }, onDismiss = { focusDockOpen = false },
+                    onRestore = { focusDockOpen = false; app.settings.setWritingFocus(false) },
+                )
+            }
+        } else if (!viewOnly) {
             when (position) {
                 // The tool-settings bar opens next to the toolbar, on the side facing the page.
                 ToolbarPosition.TOP -> TopBars(
